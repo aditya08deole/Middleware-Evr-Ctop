@@ -97,11 +97,8 @@ ok "new image tag: ${IMAGE_NAME}:${NEW_TAG}"
 step "3/8  Tests"
 if [ "$SKIP_TESTS" -eq 1 ]; then
     info "skipped (--skip-tests)"
-elif python -c 'import pytest' >/dev/null 2>&1; then
-    # `python -m pytest`, not bare `pytest`: the console script does not
-    # add the repo root to sys.path, so conftest.py's `from models import
-    # db` fails with ModuleNotFoundError.
-    python -m pytest
+elif command -v pytest >/dev/null 2>&1; then
+    pytest
     ok "test suite passed"
 else
     info "pytest not installed on this host; CI is the gate (pip install -r requirements-dev.txt to run here)"

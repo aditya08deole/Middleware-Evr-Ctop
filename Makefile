@@ -15,7 +15,7 @@ HEALTH_TIMEOUT := 120
 
 .DEFAULT_GOAL := help
 .PHONY: help preflight build up down restart dev logs status health test lint fmt fmt-check audit shell ps \
-        deploy rollback rollback-list backup watchdog bootstrap ui
+        deploy rollback rollback-list backup watchdog bootstrap ui preview preview-tunnel preview-stop
 
 help: ## Show this help
 	@echo "CTOP middleware — available targets:"
@@ -29,7 +29,6 @@ help: ## Show this help
 ui: ## Open the browser deployment UI (buttons instead of commands)
 	@echo "Starting the deployment UI. Use sudo if you still need 'Set up this server'."
 	@python3 deploy-ui.py
-
 # --- Phase 5: deploy and revert -------------------------------------------
 deploy: ## Build, start and verify health; auto-rolls back if unhealthy
 	@bash scripts/deploy.sh

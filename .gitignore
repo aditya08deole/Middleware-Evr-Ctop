@@ -60,9 +60,7 @@ Thumbs.db
 # Local runtime artifacts (dev server PID file)
 *.pid
 
-# Rollback marker / deploy state written by scripts/deploy.sh
+# Rollback markers and deployment state.
+.last-known-good-image
 .deploy-state/
-
-# Local backup archives from scripts/backup.sh
 backups/
-
