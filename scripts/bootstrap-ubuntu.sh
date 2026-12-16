@@ -88,9 +88,9 @@ apt-get update -qq
 #           live device mirror; without it the script falls back to `cp`,
 #           which can capture a torn write on a database being written to
 apt-get install -y -qq \
-    ca-certificates curl gnupg git make jq sqlite3 logrotate \
+    ca-certificates curl gnupg git make jq sqlite3 python3 util-linux logrotate \
     unattended-upgrades apt-listchanges >/dev/null
-ok "base packages present (including jq and sqlite3)"
+ok "base packages present (including jq, sqlite3, and Python 3)"
 
 step "Installing Docker from Docker's official apt repository"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then

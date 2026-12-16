@@ -1,33 +1,8 @@
 name: Deploy
 
-# THIS IS THE FILE THAT WAS MISSING.
-#
-# The old scripts/server-setup.sh installed a self-hosted runner labelled
-# "evara-middleware" and told the operator that pushes to main would deploy
-# themselves. That was never true: this workflow did not exist, so the
-# runner sat idle waiting for a job that could never be queued. Anyone who
-# followed the setup guide believed they had continuous deployment and had
-# nothing.
-#
-# PREREQUISITES on the server (one time):
-#   1. Clone this repository to the deployment directory and put the three
-#      secret files in it:
-#        sudo mkdir -p /opt/ctop-middleware
-#        sudo chown $USER:$USER /opt/ctop-middleware
-#        git clone <repo> /opt/ctop-middleware
-#        scp .env encryption.key service-account-key.json <server>:/opt/ctop-middleware/
-#   2. Run the bootstrap, which installs Docker, the firewall, the systemd
-#      units, backups, the watchdog, and the CI runner:
-#        cd /opt/ctop-middleware
-#        RUNNER_TOKEN=<token> REPO_URL=<repo-url> \
-#          sudo ./scripts/bootstrap-ubuntu.sh --with-runner
-#      The token comes from repo Settings > Actions > Runners > New
-#      self-hosted runner, and expires in about an hour.
-#   3. Set the DEPLOY_DIR repository variable to the deployment directory
-#      (Settings > Secrets and variables > Actions > Variables). Defaults to
-#      /opt/ctop-middleware if unset.
-#
-# See DEPLOYMENT.md for the full walkthrough.
+# PREREQUISITES: install a validated deployment ZIP on the server, configure
+# the self-hosted runner labelled evara-middleware, and set DEPLOY_DIR if the
+# default /opt/ctop-middleware is not used. See DEPLOYMENT_LINUX.md.
 #
 # Why a separate directory instead of the runner's workspace: the runner
 # checks out into a fresh _work directory on every run, which does not and
@@ -36,9 +11,30 @@ name: Deploy
 # exactly one place that CI never overwrites.
 
 on:
-  push:
+  # Deploy only after the complete CI workflow for this exact main commit
+  # finishes successfully.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
+  # Recovery poll: confirm CI passed for current main and reconcile a missed
+  # deployment event. Failed SHAs are blocked so this cannot loop on a bad release.
+  schedule:
+    - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      retry_failed_sha:
+        description: Explicitly retry a SHA previously blocked after rollback
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
 # Never run two deploys at once against the same server, and never cancel a
 # deploy half-way through — an interrupted `compose up` can leave the stack
@@ -48,99 +44,189 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Re-run the full quality gate rather than trusting that CI already
-  # passed. A workflow triggered by `push` cannot depend on a job in
-  # another workflow file, and "it probably passed" is not a gate.
+  # The workflow_run trigger waits for CI to finish successfully. Scheduled
+  # runs consult that CI result; manual dispatch repeats the release gates.
   verify:
     name: Verify before deploying
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    outputs:
+      release_ready: ${{ steps.release-gate.outputs.ready || steps.manual-gate.outputs.ready }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+
+      - name: Require successful CI for this exact commit
+        id: release-gate
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "CI completed successfully for $RELEASE_SHA."
+            exit 0
+          fi
+          response="$(curl --fail --silent --show-error --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$RELEASE_SHA&branch=main&per_page=100")"
+          if echo "$response" | jq -e --arg sha "$RELEASE_SHA" \
+            '.workflow_runs | any(.head_sha == $sha and .status == "completed" and .conclusion == "success")' >/dev/null; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "CI passed for $RELEASE_SHA; scheduled reconciliation may proceed."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "CI has not passed for $RELEASE_SHA; deployment is blocked." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Prepare manual verification
+        id: manual-gate
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-python@v5
+        if: github.event_name == 'workflow_dispatch'
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
-      - run: |
+      - name: Install manual verification dependencies
+        if: github.event_name == 'workflow_dispatch'
+        run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
-      - run: ruff check .
-      - run: black --check .
+      - name: Ruff
+        if: github.event_name == 'workflow_dispatch'
+        run: ruff check .
+      - name: Black
+        if: github.event_name == 'workflow_dispatch'
+        run: black --check .
       # python -m pytest, not bare pytest -- see the note in ci.yml.
-      - run: python -m pytest
+      - name: Tests
+        if: github.event_name == 'workflow_dispatch'
+        run: python -m pytest
+      - name: Shell script syntax
+        if: github.event_name == 'workflow_dispatch'
+        run: bash -n entrypoint.sh scripts/*.sh
+      - uses: docker/setup-buildx-action@v3
+        if: github.event_name == 'workflow_dispatch'
+      - name: Verify production image build
+        if: github.event_name == 'workflow_dispatch'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ctop-middleware:verify
 
   deploy:
     name: Deploy to production
     needs: verify
+    if: needs.verify.result == 'success' && needs.verify.outputs.release_ready == 'true'
     runs-on: [self-hosted, evara-middleware]
     environment: production
     env:
       DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ctop-middleware' }}
-      DEPLOY_TAG: ${{ github.sha }}
+      DEPLOY_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+      ALLOW_FAILED_RETRY: ${{ github.event.inputs.retry_failed_sha || 'false' }}
     steps:
-      - name: Check the deployment directory is set up
+      - name: Check out the exact verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+
+      - name: Confirm this is still the latest main commit and not already deployed
+        id: reconcile
         run: |
           set -euo pipefail
+          latest_main="$(git ls-remote origin refs/heads/main | awk 'NR == 1 {print $1}')"
+          if [ -z "$latest_main" ] || [ "$latest_main" != "$DEPLOY_TAG" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Commit is no longer the latest main revision; skipping stale deployment."
+            exit 0
+          fi
           if [ ! -d "$DEPLOY_DIR" ]; then
             echo "::error::$DEPLOY_DIR does not exist. Install the deployment ZIP first."
             exit 1
           fi
+          mkdir -p "$DEPLOY_DIR/.deploy-state"
+          chmod 700 "$DEPLOY_DIR/.deploy-state"
+          if [ -e "$DEPLOY_DIR/.deploy-state/needs-manual-recovery" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::error::Previous rollback needs manual recovery; automatic deployments are paused."
+            echo "Restore the saved source and the last healthy image, verify health, then clear .deploy-state/needs-manual-recovery." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          current="$(cat "$DEPLOY_DIR/.deploy-state/current-tag" 2>/dev/null || true)"
+          if [ "$current" = "$DEPLOY_TAG" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "This commit is already the current stable release."
+            exit 0
+          fi
+          failed_marker="$DEPLOY_DIR/.deploy-state/failed-$DEPLOY_TAG"
+          if [ -e "$failed_marker" ] && [ "$ALLOW_FAILED_RETRY" != "true" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::This SHA previously failed and rolled back; automatic retry is blocked."
+            echo "Fix the code and push a new commit, or use workflow_dispatch with retry_failed_sha=true." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           for secret in .env encryption.key service-account-key.json; do
-            if [ ! -s "$DEPLOY_DIR/$secret" ]; then
-              echo "::error::Required deployment secret is missing: $DEPLOY_DIR/$secret"
+            if [ ! -s "$DEPLOY_DIR/$secret" ] || [ -d "$DEPLOY_DIR/$secret" ]; then
+              echo "::error::Required deployment secret is missing or invalid: $DEPLOY_DIR/$secret"
               exit 1
             fi
           done
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
 
-      - name: Overlay the verified commit while preserving server secrets and state
+      - name: Deploy with source and image rollback
+        if: steps.reconcile.outputs.deploy == 'true'
         run: |
           set -euo pipefail
-          tar -C "$GITHUB_WORKSPACE" \
-            --exclude='./.git' \
-            --exclude='./.env' \
-            --exclude='./encryption.key' \
-            --exclude='./service-account-key.json' \
-            --exclude='./instance' \
-            --exclude='./backups' \
-            --exclude='./.deploy-state' \
-            --exclude='./release-bundles' \
-            --exclude='./.tools' \
-            -cf - . | tar -C "$DEPLOY_DIR" -xf -
+          ALLOW_FAILED_RETRY="$ALLOW_FAILED_RETRY" \
+            bash "$GITHUB_WORKSPACE/scripts/deploy-release.sh" \
+              "$GITHUB_WORKSPACE" "$DEPLOY_DIR" "$DEPLOY_TAG"
 
-      # scripts/deploy.sh does the whole sequence: preflight, record the
-      # running tag, build a SHA-tagged image, start it, wait for /health,
-      # and — if it does not come up — put the previous image back by itself
-      # and report failure. Keeping that logic in the script rather than in
-      # workflow steps means an operator on the server runs exactly the same
-      # deploy path as CI does, so a problem reproduces identically.
-      #
-      # Tests already ran in the `verify` job above, so they are skipped here
-      # rather than run a third time on the server.
-      - name: Deploy (health-gated, auto-rollback)
+      - name: Block this SHA after an unsuccessful deployment run
+        if: failure()
         run: |
-          cd "$DEPLOY_DIR"
-          bash scripts/deploy.sh --skip-tests
+          set -euo pipefail
+          if [ -d "$DEPLOY_DIR/.deploy-state" ]; then
+            marker="$DEPLOY_DIR/.deploy-state/failed-$DEPLOY_TAG"
+            current="$(cat "$DEPLOY_DIR/.deploy-state/current-tag" 2>/dev/null || true)"
+            if { [ "$current" != "$DEPLOY_TAG" ] || [ -e "$DEPLOY_DIR/.deploy-state/needs-manual-recovery" ]; } && [ ! -e "$marker" ]; then
+              printf 'failed_at=%s\nreason=deployment workflow failed before release was marked stable\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
+              chmod 600 "$marker"
+            fi
+          fi
 
       - name: Report state
         if: always()
         run: |
-          cd "$DEPLOY_DIR"
-          docker compose ps || true
-          if [ -s .deploy-state/current-tag ]; then
-            echo "Running tag: $(cat .deploy-state/current-tag)"
+          if [ -d "$DEPLOY_DIR" ]; then
+            cd "$DEPLOY_DIR"
+            docker compose ps || true
+            if [ -s .deploy-state/current-tag ]; then
+              echo "Current stable tag: $(cat .deploy-state/current-tag)"
+            fi
+            if [ -s ".deploy-state/failed-$DEPLOY_TAG" ]; then
+              echo "Failed candidate: $DEPLOY_TAG" >> "$GITHUB_STEP_SUMMARY"
+              cat ".deploy-state/failed-$DEPLOY_TAG" >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
 
       - name: Explain a failure
         if: failure()
         run: |
-          cd "$DEPLOY_DIR"
-          echo "::error::Deploy of ${{ github.sha }} failed."
+          if [ -d "$DEPLOY_DIR" ]; then cd "$DEPLOY_DIR"; fi
+          echo "::error::Deploy of $DEPLOY_TAG failed."
           if [ -s .deploy-state/current-tag ]; then
             running="$(cat .deploy-state/current-tag)"
-            if [ "$running" != "${{ github.sha }}" ] && \
-               [ "${running}" != "$(git rev-parse --short=12 ${{ github.sha }})" ]; then
+            if [ "$running" != "$DEPLOY_TAG" ]; then
               echo "::warning::Automatically rolled back — the service is up on ${running}."
             else
               echo "::error::The service may be DOWN. Check the logs below."

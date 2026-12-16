@@ -31,6 +31,15 @@ fail() { red   "  FAIL  $*"; FAIL=$((FAIL + 1)); }
 warn() { ylw   "  WARN  $*"; WARN=$((WARN + 1)); }
 ok()   { grn   "  ok    $*"; }
 
+# If there is no known-good image, or a rollback could not be verified, keep
+# systemd from restarting code that has not been proven stable. The release
+# deployer may bypass only blocked-start while it tests a newer verified SHA.
+if [ -e .deploy-state/needs-manual-recovery ]; then
+    fail "a prior rollback needs manual recovery; refusing to start the stack"
+elif [ -e .deploy-state/blocked-start ] && [ "${ALLOW_BLOCKED_START:-false}" != "true" ]; then
+    fail "no stable release is available; refusing to start the unverified source"
+fi
+
 echo "Preflight checks"
 echo "----------------"
 

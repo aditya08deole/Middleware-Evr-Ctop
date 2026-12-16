@@ -55,7 +55,9 @@ scp .env encryption.key service-account-key.json <user>@<server>:/opt/ctop-middl
 sudo ./scripts/bootstrap-ubuntu.sh
 ```
 
-To also register the CI runner so pushes to `main` deploy themselves
+To also register the CI runner so verified updates from `main` deploy
+automatically. Deployment waits for the full CI workflow to succeed, and
+GitHub runs a 15-minute reconciliation check for missed events.
 (token from repo *Settings → Actions → Runners → New self-hosted runner*;
 it expires in about an hour):
 
@@ -86,18 +88,23 @@ Options: `--deploy-dir PATH`, `--with-runner`, `--skip-firewall`,
 make deploy          # build, start, verify health, auto-rollback on failure
 ```
 
-Or just `git push origin main`, which runs the same script via CI.
+Push changes to `main`. The deploy workflow runs only after the exact
+commit's CI workflow succeeds. A scheduled GitHub Actions check reconciles
+missed events, but requires a successful CI run for the same commit. See
+[DEPLOYMENT_LINUX.md](DEPLOYMENT_LINUX.md) for setup and recovery details.
 
 The sequence:
 
 1. **Preflight** — secrets present, correct type, Docker usable
-2. Resolve the commit and tag the image with its short SHA
-3. Run the tests
-4. **Record the currently running tag** as the rollback target
-5. Build `ctop-middleware:<sha>`
-6. Start it
-7. **Wait for `/health`** (up to 150 s)
-8. If it never becomes healthy → **put the previous image back automatically**, verify *that* is healthy, and report failure
+2. Snapshot application files while preserving server secrets and persistent data
+3. **Record the currently running image** as the rollback target
+4. Build and start `ctop-middleware:<sha>`
+5. **Wait for `/health` and the dashboard route**
+6. If deployment fails, restore the previous source tree and image, then verify
+   the previous release is healthy
+7. Record the failed SHA so scheduled runs do not retry it; a newer commit can
+   deploy after CI succeeds
+8. Mark a release current only after health checks pass
 
 The old `deploy.sh` ended at step 6 and printed `docker compose ps`. A new
 image that started and then crash-looped was reported as a successful
@@ -113,8 +120,10 @@ deploy.
 
 ## 3. Rolling back
 
-Automatic rollback only covers a version that fails its health check. For a
-version that is *healthy but wrong*, decide yourself:
+The local `make deploy` command rolls the image back when health checks fail.
+The GitHub release workflow also restores the prior source tree if an update
+fails during sync, preflight, build, or startup. For a version that is
+*healthy but wrong*, decide yourself:
 
 ```bash
 make rollback             # back to the previous image

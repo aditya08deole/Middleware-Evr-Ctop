@@ -83,7 +83,7 @@ wait_for_dashboard() {
 
 # ---------------------------------------------------------------------------
 step "1/8  Preflight"
-bash scripts/preflight.sh
+ALLOW_BLOCKED_START="${ALLOW_BLOCKED_START:-false}" bash scripts/preflight.sh
 
 # ---------------------------------------------------------------------------
 step "2/8  Resolving the commit to deploy"

@@ -58,7 +58,9 @@ repository clone URL. Never commit the runner token.
 
 In GitHub, set the Actions repository variable DEPLOY_DIR to
 /opt/ctop-middleware. Configure the production environment protection rules
-and require CI checks in branch protection for main.
+and require CI checks in branch protection for main. The Ubuntu bootstrap
+installs Python 3, used by the standard-library release synchronizer to
+snapshot and restore application files while retaining secrets and data.
 
 Push a reviewed change to main.
 
@@ -66,11 +68,59 @@ Push a reviewed change to main.
     git commit -m "Describe the change"
     git push origin main
 
-GitHub runs lint, formatting checks, tests, and a Docker build. If they pass,
-the self-hosted runner overlays the verified application code while retaining
-the server's secret files and persistent data, then runs the deployment
-script, checks /health and the dashboard route, and attempts automatic
-rollback if deployment health checks fail.
+The deployment workflow waits for the complete CI workflow to succeed, checks
+out that exact commit on the self-hosted runner, and deploys it through a
+source-and-image rollback gate. A GitHub scheduled workflow checks `main`
+every 15 minutes and consults CI for that exact SHA, so it can reconcile a
+missed event without bypassing failed checks. It skips an already-deployed
+SHA and refuses to redeploy a SHA that previously failed and rolled back.
+Fix the issue and push a new commit; that SHA can deploy after CI succeeds.
+A deliberate manual workflow dispatch can explicitly retry a failed SHA.
+
+Before deployment, the runner confirms the candidate is still the latest
+`main` commit. It snapshots the application files while preserving `.env`,
+`encryption.key`, Firebase credentials, `instance/`, backups, and deployment
+state. A failed source sync, preflight, image build, startup, or health check
+restores the previous source tree and image, then verifies the previous
+health endpoint and dashboard route. The failed SHA is recorded in
+`.deploy-state/failed-<sha>` so scheduled runs do not retry it repeatedly. A
+release is marked current only after the deployment checks pass.
+
+If the server has no previous stable image (for example, a failed first
+install), the candidate is stopped and `.deploy-state/blocked-start` prevents
+systemd or `make up` from starting unverified source. A newer CI-approved SHA
+can still deploy; a successful release clears that guard.
+
+If rollback itself cannot restore the prior source or health, deployment stops
+and creates `.deploy-state/needs-manual-recovery`. New automatic releases are
+blocked until an operator restores the saved source snapshot, confirms the
+previous release is healthy, and clears that marker. The source-only snapshot
+is stored beside the deployment directory in `<DEPLOY_DIR>.rollback/`; it
+does not contain the server secret files or runtime data.
+
+For manual recovery, inspect the marker to find the retained snapshot, restore
+its source tree, start the recorded previous image, and verify both routes:
+
+    cd /opt/ctop-middleware
+    cat .deploy-state/needs-manual-recovery
+    SNAPSHOT='/opt/ctop-middleware.rollback/<snapshot-from-marker>'
+    python3 "$SNAPSHOT/scripts/sync_deployment_tree.py" "$SNAPSHOT" /opt/ctop-middleware
+    if [ -s .deploy-state/current-tag ]; then
+      IMAGE_TAG="$(cat .deploy-state/current-tag)" docker compose up -d --remove-orphans
+      curl --fail --show-error http://127.0.0.1:8090/health
+      curl --fail --show-error --location http://127.0.0.1:8090/
+      rm .deploy-state/needs-manual-recovery .deploy-state/blocked-start
+    else
+      docker compose down --remove-orphans
+      rm .deploy-state/needs-manual-recovery
+      # Keep blocked-start: no known-good image exists to start. A new
+      # CI-approved commit can deploy and will clear this marker on success.
+    fi
+
+When a previous image exists, clear the markers only after both checks
+succeed. If no previous image exists, keep `blocked-start` and leave the
+service stopped; the next scheduled run can deploy the latest commit whose
+CI has passed.
 
 Monitor deployments in GitHub Actions or on the server.
 
