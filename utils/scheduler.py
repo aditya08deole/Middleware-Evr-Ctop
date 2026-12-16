@@ -124,8 +124,11 @@ def process_device(device_id):
         _record_source_check(
             device,
             data_source != "emqx" or emqx_service.is_subscribed(device_id),
-            (raw_data.get("feeds") or [{}])[-1].get("created_at")
-            if raw_data and raw_data.get("feeds") else None,
+            (
+                (raw_data.get("feeds") or [{}])[-1].get("created_at")
+                if raw_data and raw_data.get("feeds")
+                else None
+            ),
         )
 
         logger.info(f"Fetched data for device {device.name}")
@@ -330,9 +333,7 @@ def process_device(device_id):
 
         # Track the consecutive-failure streak that the backoff check above
         # and the needs_attention UI flag both depend on.
-        device.consecutive_failures = (
-            consecutive_failures + 1 if last_send_error else 0
-        )
+        device.consecutive_failures = consecutive_failures + 1 if last_send_error else 0
         device.needs_attention = device.consecutive_failures >= CTOP_ATTENTION_THRESHOLD
         device.last_ctop_attempt_time = now
         if (
@@ -353,6 +354,7 @@ def process_device(device_id):
         # Confirm EMQX buffer consumption on any success, rollback on total failure
         if data_source == "emqx":
             from utils.scheduler_firestore import _is_permanent_ctop_failure
+
             if success_count > 0 or _is_permanent_ctop_failure(last_send_error):
                 emqx_service.confirm_consumed(device_id)
             else:
@@ -374,7 +376,11 @@ def _record_source_check(device, available, reading_at=None):
 
     now = datetime.utcnow()
     previous = db.session.get(SourceCheck, device.id)
-    since = previous.connected_since if previous and previous.available and available else now
+    since = (
+        previous.connected_since
+        if previous and previous.available and available
+        else now
+    )
     reading = None
     if reading_at:
         try:
@@ -383,9 +389,15 @@ def _record_source_check(device, available, reading_at=None):
                 reading = reading.astimezone(timezone.utc).replace(tzinfo=None)
         except ValueError:
             reading = None
-    db.session.merge(SourceCheck(device_id=device.id, available=bool(available),
-                                 checked_at=now, reading_at=reading,
-                                 connected_since=since))
+    db.session.merge(
+        SourceCheck(
+            device_id=device.id,
+            available=bool(available),
+            checked_at=now,
+            reading_at=reading,
+            connected_since=since,
+        )
+    )
     db.session.commit()
 
 
@@ -421,13 +433,15 @@ def process_device_safe(device_id):
     try:
         from contextlib import nullcontext
 
-        with (_app.app_context() if _app is not None else nullcontext()):
+        with _app.app_context() if _app is not None else nullcontext():
             device = db.session.get(Device, device_id)
             if not device or not device.is_active:
                 return
             ctop_service.retry_pending(device_id)
             if device.data_source == "emqx":
-                emqx_service.drain_available(device_id, lambda: process_device(device_id))
+                emqx_service.drain_available(
+                    device_id, lambda: process_device(device_id)
+                )
             else:
                 process_device(device_id)
     finally:

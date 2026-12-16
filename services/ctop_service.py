@@ -102,7 +102,9 @@ class CTOPService:
     def retry_pending(self, device_id, device_data=None):
         key = f"{self.use_firebase}:{device_id}"
         for row_id, url, raw_payload in self.retries.due(key):
-            reply = self.send_to_ctop(device_id, device_data, json.loads(raw_payload), only_url=url)
+            reply = self.send_to_ctop(
+                device_id, device_data, json.loads(raw_payload), only_url=url
+            )
             retry = not reply.get("success") and self._retriable(reply)
             self.retries.finish_attempt(row_id, retry)
 
@@ -214,8 +216,15 @@ class CTOPService:
         if only_url is not None:
             targets = [(url, header) for url, header in targets if url == only_url]
             if not targets:
-                logging.getLogger(__name__).warning("Removed CTOP destination for device %s; cancelling its retry", device_id)
-                return {"success": False, "error": "Destination removed", "response": {"status_code": 410}}
+                logging.getLogger(__name__).warning(
+                    "Removed CTOP destination for device %s; cancelling its retry",
+                    device_id,
+                )
+                return {
+                    "success": False,
+                    "error": "Destination removed",
+                    "response": {"status_code": 410},
+                }
         if not targets:
             return {"error": "No CTOP URL configured"}
 
@@ -252,7 +261,9 @@ class CTOPService:
         if failed and overall_success:
             for result in failed:
                 if self._retriable(result):
-                    self.retries.enqueue(f"{self.use_firebase}:{device_id}", result["url"], payload)
+                    self.retries.enqueue(
+                        f"{self.use_firebase}:{device_id}", result["url"], payload
+                    )
             # At least one endpoint took the data, so the pipeline can still
             # advance — but a partial failure must not vanish silently.
             failed_summary = ", ".join(f"{r['url']} ({r['error']})" for r in failed)
@@ -336,7 +347,10 @@ class CTOPService:
                 # e.g. a 404 "node token not found" will not start succeeding
                 # by resending the identical payload a moment later. Stop
                 # burning attempts and wall-clock time on it.
-                if 300 <= response.status_code < 500 and response.status_code not in (408, 429):
+                if 300 <= response.status_code < 500 and response.status_code not in (
+                    408,
+                    429,
+                ):
                     return False, last_response_data, last_error
 
             except requests.exceptions.Timeout:

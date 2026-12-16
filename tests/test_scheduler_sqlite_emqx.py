@@ -67,14 +67,12 @@ def test_process_device_routes_emqx_devices_through_emqx_service(app):
     mock_preprocess = mock.MagicMock()
     mock_ctop = mock.MagicMock()
 
-    with app.app_context(), mock.patch.object(
-        scheduler_module, "emqx_service", mock_emqx
-    ), mock.patch.object(
-        scheduler_module, "thingspeak_service", mock_thingspeak
-    ), mock.patch.object(
-        scheduler_module, "preprocess_service", mock_preprocess
-    ), mock.patch.object(
-        scheduler_module, "ctop_service", mock_ctop
+    with (
+        app.app_context(),
+        mock.patch.object(scheduler_module, "emqx_service", mock_emqx),
+        mock.patch.object(scheduler_module, "thingspeak_service", mock_thingspeak),
+        mock.patch.object(scheduler_module, "preprocess_service", mock_preprocess),
+        mock.patch.object(scheduler_module, "ctop_service", mock_ctop),
     ):
         scheduler_module.process_device(device_id)
 
@@ -102,14 +100,12 @@ def test_process_device_still_routes_thingspeak_devices_normally(app):
     mock_preprocess = mock.MagicMock()
     mock_ctop = mock.MagicMock()
 
-    with app.app_context(), mock.patch.object(
-        scheduler_module, "emqx_service", mock_emqx
-    ), mock.patch.object(
-        scheduler_module, "thingspeak_service", mock_thingspeak
-    ), mock.patch.object(
-        scheduler_module, "preprocess_service", mock_preprocess
-    ), mock.patch.object(
-        scheduler_module, "ctop_service", mock_ctop
+    with (
+        app.app_context(),
+        mock.patch.object(scheduler_module, "emqx_service", mock_emqx),
+        mock.patch.object(scheduler_module, "thingspeak_service", mock_thingspeak),
+        mock.patch.object(scheduler_module, "preprocess_service", mock_preprocess),
+        mock.patch.object(scheduler_module, "ctop_service", mock_ctop),
     ):
         scheduler_module.process_device(device_id)
 
@@ -149,14 +145,12 @@ def test_process_device_safe_pushes_app_context_for_bare_thread_call(app):
     mock_thingspeak = mock.MagicMock()
     mock_thingspeak.fetch_data.return_value = (True, {"channel": {}, "feeds": []}, None)
 
-    with mock.patch.object(scheduler_module, "_app", app), mock.patch.object(
-        scheduler_module, "thingspeak_service", mock_thingspeak
-    ), mock.patch.object(
-        scheduler_module, "preprocess_service", mock.MagicMock()
-    ), mock.patch.object(
-        scheduler_module, "ctop_service", mock.MagicMock()
-    ), mock.patch.object(
-        scheduler_module, "emqx_service", mock.MagicMock()
+    with (
+        mock.patch.object(scheduler_module, "_app", app),
+        mock.patch.object(scheduler_module, "thingspeak_service", mock_thingspeak),
+        mock.patch.object(scheduler_module, "preprocess_service", mock.MagicMock()),
+        mock.patch.object(scheduler_module, "ctop_service", mock.MagicMock()),
+        mock.patch.object(scheduler_module, "emqx_service", mock.MagicMock()),
     ):
         # Deliberately NOT wrapped in `with app.app_context()` — simulates
         # the raw background thread the EMQX on-message callback runs in.

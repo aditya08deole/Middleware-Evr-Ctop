@@ -124,12 +124,16 @@ def process_device(device_id, device_data):
                 device_id, device_data
             )
 
-        source_available = success and (data_source != "emqx" or emqx_service.is_subscribed(device_id))
+        source_available = success and (
+            data_source != "emqx" or emqx_service.is_subscribed(device_id)
+        )
         source_feeds = (raw_data or {}).get("feeds") or []
         observed_time = (raw_data or {}).get("latest_reading_time")
         if source_feeds and not observed_time:
             observed_time = source_feeds[-1].get("created_at")
-        local_device_store.record_source_check(device_id, source_available, observed_time)
+        local_device_store.record_source_check(
+            device_id, source_available, observed_time
+        )
 
         if not success:
             logger.error(
@@ -308,7 +312,9 @@ def process_device(device_id, device_data):
 
         if not processed_data:
             if data_source == "emqx":
-                logger.warning("MQTT reading for %s contained no processable fields", device_id)
+                logger.warning(
+                    "MQTT reading for %s contained no processable fields", device_id
+                )
                 emqx_service.confirm_consumed(device_id)
             # Fresh data was fetched but preprocessing produced no entries.
             # No send was attempted, so don't overwrite last_status — see
@@ -578,8 +584,12 @@ def process_device_safe(device_id, device_data):
         if device.get("is_active", True):
             ctop_service.retry_pending(device_id, device)
         if device.get("data_source") == "emqx":
-            emqx_service.drain_available(device_id, lambda: process_device(
-                device_id, local_device_store.get_device_by_id(device_id) or device))
+            emqx_service.drain_available(
+                device_id,
+                lambda: process_device(
+                    device_id, local_device_store.get_device_by_id(device_id) or device
+                ),
+            )
         else:
             process_device(device_id, device)
     finally:

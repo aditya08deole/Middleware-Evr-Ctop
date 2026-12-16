@@ -172,8 +172,9 @@ def get_device_status():
         devices = device_cache.get_devices(active_only=False)
 
         from utils.telemetry_status import scheduler_status
-        monitor = current_app.extensions.get('telemetry_monitor')
-        counts = {'online': 0, 'offline': 0, 'unknown': 0, 'disabled': 0}
+
+        monitor = current_app.extensions.get("telemetry_monitor")
+        counts = {"online": 0, "offline": 0, "unknown": 0, "disabled": 0}
         for device in devices:
             status = monitor.status(device) if monitor else scheduler_status(device)
             counts[status] += 1
@@ -182,10 +183,10 @@ def get_device_status():
             {
                 "success": True,
                 "data": {
-                    "active": counts['online'],
-                    "inactive": counts['offline'],
-                    "unknown": counts['unknown'],
-                    "disabled": counts['disabled'],
+                    "active": counts["online"],
+                    "inactive": counts["offline"],
+                    "unknown": counts["unknown"],
+                    "disabled": counts["disabled"],
                 },
             }
         )

@@ -51,11 +51,10 @@ def simulate_full_sync(device_count=500):
     store.flush()
 
     # 2. Mock Services to simulate high-speed network responses
-    with patch(
-        "services.thingspeak_service.ThingSpeakService.fetch_data"
-    ) as mock_fetch, patch(
-        "services.ctop_service.CTOPService.send_to_ctop"
-    ) as mock_send:
+    with (
+        patch("services.thingspeak_service.ThingSpeakService.fetch_data") as mock_fetch,
+        patch("services.ctop_service.CTOPService.send_to_ctop") as mock_send,
+    ):
 
         # Mock ThingSpeak to return new data in correct format
         mock_fetch.return_value = (

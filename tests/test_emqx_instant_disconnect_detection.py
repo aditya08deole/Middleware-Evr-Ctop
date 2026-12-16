@@ -56,8 +56,9 @@ class TestFirestoreInstantDisconnectDetection:
         mock_emqx.is_connected.return_value = is_connected
         mock_local_store = MagicMock()
 
-        with patch.object(sf, "emqx_service", mock_emqx), patch.object(
-            sf, "local_device_store", mock_local_store
+        with (
+            patch.object(sf, "emqx_service", mock_emqx),
+            patch.object(sf, "local_device_store", mock_local_store),
         ):
             sf.process_device("dev1", device_data)
 
@@ -109,9 +110,11 @@ class TestFirestoreInstantDisconnectDetection:
         mock_emqx = MagicMock()
         mock_local_store = MagicMock()
 
-        with patch.object(sf, "thingspeak_service", mock_thingspeak), patch.object(
-            sf, "emqx_service", mock_emqx
-        ), patch.object(sf, "local_device_store", mock_local_store):
+        with (
+            patch.object(sf, "thingspeak_service", mock_thingspeak),
+            patch.object(sf, "emqx_service", mock_emqx),
+            patch.object(sf, "local_device_store", mock_local_store),
+        ):
             sf.process_device("dev1", device_data)
 
         mock_emqx.is_connected.assert_not_called()
@@ -149,8 +152,9 @@ class TestSqliteInstantDisconnectDetection:
         mock_emqx.fetch_data.return_value = (True, {"feeds": []}, None)
         mock_emqx.is_connected.return_value = is_connected
 
-        with app.app_context(), patch.object(
-            sqlite_scheduler, "emqx_service", mock_emqx
+        with (
+            app.app_context(),
+            patch.object(sqlite_scheduler, "emqx_service", mock_emqx),
         ):
             sqlite_scheduler.process_device(device_id)
 

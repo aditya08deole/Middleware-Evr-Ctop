@@ -4,6 +4,7 @@ from models import db
 
 class DeliveryCursor(db.Model):
     """Last delivered ThingSpeak entry in the SQL backend."""
+
     device_id = db.Column(db.Integer, primary_key=True)
     channel_id = db.Column(db.String(64), nullable=False)
     entry_id = db.Column(db.BigInteger, nullable=False)
@@ -11,6 +12,7 @@ class DeliveryCursor(db.Model):
 
 class SourceCheck(db.Model):
     """Most recent source read, independent of CTOP delivery status."""
+
     device_id = db.Column(db.Integer, primary_key=True)
     available = db.Column(db.Boolean, nullable=False)
     checked_at = db.Column(db.DateTime, nullable=False)

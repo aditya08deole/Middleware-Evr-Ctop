@@ -46,10 +46,11 @@ def _run(device_data, send_result):
     mock_ctop.send_to_ctop.return_value = send_result
     mock_local_store = MagicMock()
 
-    with patch.object(dr, "thingspeak_service", mock_thingspeak), patch.object(
-        dr, "preprocess_service", mock_preprocess
-    ), patch.object(dr, "ctop_service", mock_ctop), patch.object(
-        dr, "local_device_store", mock_local_store
+    with (
+        patch.object(dr, "thingspeak_service", mock_thingspeak),
+        patch.object(dr, "preprocess_service", mock_preprocess),
+        patch.object(dr, "ctop_service", mock_ctop),
+        patch.object(dr, "local_device_store", mock_local_store),
     ):
         result = dr._sync_device_data("dev1", device_data)
 

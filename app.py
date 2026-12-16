@@ -148,7 +148,7 @@ def create_app(config_name="default"):
 
         telemetry_monitor = PreviewTelemetryMonitor(device_cache.get_devices)
         telemetry_monitor.start()
-    app.extensions['telemetry_monitor'] = telemetry_monitor
+    app.extensions["telemetry_monitor"] = telemetry_monitor
 
     # Routes
     @app.route("/")
@@ -202,7 +202,11 @@ def create_app(config_name="default"):
                 {
                     "status": "healthy" if ready else "degraded",
                     "environment": os.environ.get("FLASK_ENV", "development"),
-                    "scheduler": "running" if running else ("disabled-preview" if preview else "stopped"),
+                    "scheduler": (
+                        "running"
+                        if running
+                        else ("disabled-preview" if preview else "stopped")
+                    ),
                 }
             ),
             200 if ready else 503,
@@ -283,7 +287,11 @@ def create_app(config_name="default"):
         # construction, and made the disabled-device count unrecoverable.
         all_devices = device_cache.get_devices(active_only=False)
         from utils.telemetry_status import scheduler_status
-        if not telemetry_monitor and os.environ.get("USE_FIREBASE", "false").lower() != "true":
+
+        if (
+            not telemetry_monitor
+            and os.environ.get("USE_FIREBASE", "false").lower() != "true"
+        ):
             from models.processed_data_model import SourceCheck
 
             checks = {
@@ -291,7 +299,9 @@ def create_app(config_name="default"):
                     "available": row.available,
                     "checked": row.checked_at.isoformat() if row.checked_at else None,
                     "reading": row.reading_at.isoformat() if row.reading_at else None,
-                    "since": row.connected_since.isoformat() if row.connected_since else None,
+                    "since": (
+                        row.connected_since.isoformat() if row.connected_since else None
+                    ),
                 }
                 for row in SourceCheck.query.all()
             }
@@ -301,19 +311,33 @@ def create_app(config_name="default"):
             ]
 
         all_devices = [
-            {**device, "telemetry_status": (
-                telemetry_monitor.status(device) if telemetry_monitor
-                else scheduler_status(device)
-            ), "telemetry_reason": (
-                telemetry_monitor.reason(device) if telemetry_monitor
-                else ("No recent verified telemetry status." if scheduler_status(device) == "unknown" else "")
-            ), "telemetry_last_reading": (
-                telemetry_monitor.last_reading(device) if telemetry_monitor
-                else device.get("last_reading_time")
-            ), "telemetry_offline_reported_at": (
-                telemetry_monitor.offline_reported_at(device) if telemetry_monitor
-                else None
-            )}
+            {
+                **device,
+                "telemetry_status": (
+                    telemetry_monitor.status(device)
+                    if telemetry_monitor
+                    else scheduler_status(device)
+                ),
+                "telemetry_reason": (
+                    telemetry_monitor.reason(device)
+                    if telemetry_monitor
+                    else (
+                        "No recent verified telemetry status."
+                        if scheduler_status(device) == "unknown"
+                        else ""
+                    )
+                ),
+                "telemetry_last_reading": (
+                    telemetry_monitor.last_reading(device)
+                    if telemetry_monitor
+                    else device.get("last_reading_time")
+                ),
+                "telemetry_offline_reported_at": (
+                    telemetry_monitor.offline_reported_at(device)
+                    if telemetry_monitor
+                    else None
+                ),
+            }
             for device in all_devices
         ]
 

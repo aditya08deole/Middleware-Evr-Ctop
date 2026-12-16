@@ -103,7 +103,9 @@ def get_all_logs():
     if os.environ.get("USE_FIREBASE", "false").lower() == "true":
         from firebase.firestore_service import FirestoreService
 
-        logs = FirestoreService().get_logs(device_id=device_id, log_type=log_type, limit=limit)
+        logs = FirestoreService().get_logs(
+            device_id=device_id, log_type=log_type, limit=limit
+        )
         return jsonify({"success": True, "data": logs})
 
     query = Log.query

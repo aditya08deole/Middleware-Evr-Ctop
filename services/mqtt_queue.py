@@ -9,7 +9,9 @@ from pathlib import Path
 
 class MQTTQueue:
     def __init__(self, path=None):
-        self.path = path or Path(__file__).resolve().parents[1] / "instance" / "mqtt_queue.db"
+        self.path = (
+            path or Path(__file__).resolve().parents[1] / "instance" / "mqtt_queue.db"
+        )
 
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=10)
@@ -17,7 +19,9 @@ class MQTTQueue:
             "CREATE TABLE IF NOT EXISTS readings (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             " source TEXT NOT NULL, feed TEXT NOT NULL)"
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS readings_source ON readings(source, id)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS readings_source ON readings(source, id)"
+        )
         return conn
 
     def append(self, source, feed):
@@ -34,7 +38,8 @@ class MQTTQueue:
     def first(self, source):
         with closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT id,feed FROM readings WHERE source=? ORDER BY id LIMIT 1", (source,)
+                "SELECT id,feed FROM readings WHERE source=? ORDER BY id LIMIT 1",
+                (source,),
             ).fetchone()
         if row:
             feed = json.loads(row[1])
@@ -43,10 +48,14 @@ class MQTTQueue:
 
     def acknowledge(self, source, entry_id):
         with closing(self._connect()) as conn, conn:
-            conn.execute("DELETE FROM readings WHERE source=? AND id=?", (source, entry_id))
+            conn.execute(
+                "DELETE FROM readings WHERE source=? AND id=?", (source, entry_id)
+            )
 
     def counts(self):
         if not Path(self.path).exists():
             return {}
         with closing(self._connect()) as conn:
-            return dict(conn.execute("SELECT source, COUNT(*) FROM readings GROUP BY source"))
+            return dict(
+                conn.execute("SELECT source, COUNT(*) FROM readings GROUP BY source")
+            )

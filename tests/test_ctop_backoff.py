@@ -74,10 +74,11 @@ class TestFirestoreSchedulerBackoff:
         mock_ctop.send_to_ctop.return_value = send_result
         mock_local_store = MagicMock()
 
-        with patch.object(sf, "thingspeak_service", mock_thingspeak), patch.object(
-            sf, "preprocess_service", mock_preprocess
-        ), patch.object(sf, "ctop_service", mock_ctop), patch.object(
-            sf, "local_device_store", mock_local_store
+        with (
+            patch.object(sf, "thingspeak_service", mock_thingspeak),
+            patch.object(sf, "preprocess_service", mock_preprocess),
+            patch.object(sf, "ctop_service", mock_ctop),
+            patch.object(sf, "local_device_store", mock_local_store),
         ):
             sf.process_device("dev1", device_data)
 
@@ -216,14 +217,12 @@ class TestSqliteSchedulerBackoff:
         mock_ctop = MagicMock()
         mock_ctop.send_to_ctop.return_value = send_result
 
-        with app.app_context(), patch.object(
-            sqlite_scheduler, "thingspeak_service", mock_thingspeak
-        ), patch.object(
-            sqlite_scheduler, "preprocess_service", mock_preprocess
-        ), patch.object(
-            sqlite_scheduler, "ctop_service", mock_ctop
-        ), patch.object(
-            sqlite_scheduler, "emqx_service", MagicMock()
+        with (
+            app.app_context(),
+            patch.object(sqlite_scheduler, "thingspeak_service", mock_thingspeak),
+            patch.object(sqlite_scheduler, "preprocess_service", mock_preprocess),
+            patch.object(sqlite_scheduler, "ctop_service", mock_ctop),
+            patch.object(sqlite_scheduler, "emqx_service", MagicMock()),
         ):
             sqlite_scheduler.process_device(device_id)
 

@@ -9,7 +9,6 @@ downstream pipeline (preprocess → transform → CTOP) works unchanged.
 
 import json
 import threading
-import time
 import logging
 import os
 from services.mqtt_queue import MQTTQueue
@@ -185,7 +184,10 @@ class EMQXService:
                 f"ctop/{device_id}/status", payload="offline", qos=1, retain=True
             )
 
-            source = json.dumps([self.use_firebase, str(device_id), broker_url, port, topic])
+            source = json.dumps(
+                [self.use_firebase, str(device_id), broker_url, port, topic]
+            )
+
             # Set callbacks (using closures to capture device_id)
             def on_connect(client, userdata, flags, rc, properties=None):
                 rc_val = rc if isinstance(rc, int) else rc.value
@@ -241,8 +243,12 @@ class EMQXService:
                     # Add receive timestamp if not present
                     if not isinstance(payload, dict):
                         raise ValueError("MQTT reading must be a JSON object")
-                    payload.setdefault("created_at", datetime.now(timezone.utc).isoformat())
-                    self._queue.append(source, self._mqtt_message_to_feed(payload, str(device_id)))
+                    payload.setdefault(
+                        "created_at", datetime.now(timezone.utc).isoformat()
+                    )
+                    self._queue.append(
+                        source, self._mqtt_message_to_feed(payload, str(device_id))
+                    )
 
                     # Process instantly instead of waiting for the next scheduler
                     # tick — MQTT is push-based, so a new reading should reach
@@ -369,7 +375,9 @@ class EMQXService:
                 with self._buffer_lock:
                     self._active_triggers.discard(key)
 
-        threading.Thread(target=_run, daemon=True, name=f"emqx-instant-{device_id}").start()
+        threading.Thread(
+            target=_run, daemon=True, name=f"emqx-instant-{device_id}"
+        ).start()
 
     def unsubscribe_device(self, device_id):
         """
@@ -456,8 +464,14 @@ class EMQXService:
             feed = self._queue.first(source)
             if feed:
                 self._pending[device_id_str] = (source, feed["entry_id"])
-        return True, {"channel": {"id": device_id_str, "name": device_name},
-                      "feeds": [feed] if feed else []}, None
+        return (
+            True,
+            {
+                "channel": {"id": device_id_str, "name": device_name},
+                "feeds": [feed] if feed else [],
+            },
+            None,
+        )
 
     def confirm_consumed(self, device_id):
         with self._buffer_lock:
@@ -465,7 +479,9 @@ class EMQXService:
             if pending:
                 self._queue.acknowledge(*pending)
                 del self._pending[str(device_id)]
-                self._ack_count[str(device_id)] = self._ack_count.get(str(device_id), 0) + 1
+                self._ack_count[str(device_id)] = (
+                    self._ack_count.get(str(device_id), 0) + 1
+                )
 
     def drain_available(self, device_id, process_one):
         key = str(device_id)

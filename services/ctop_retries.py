@@ -9,7 +9,9 @@ import time
 
 class CTOPRetries:
     def __init__(self, path=None):
-        self.path = Path(path or Path(__file__).resolve().parents[1] / "instance" / "ctop_retries.db")
+        self.path = Path(
+            path or Path(__file__).resolve().parents[1] / "instance" / "ctop_retries.db"
+        )
 
     def enqueue(self, device, url, payload):
         with closing(sqlite3.connect(self.path)) as conn, conn:
@@ -17,9 +19,13 @@ class CTOPRetries:
                 "CREATE TABLE IF NOT EXISTS retries (id INTEGER PRIMARY KEY, "
                 "device TEXT, url TEXT, payload TEXT, due REAL)"
             )
-            conn.execute("CREATE INDEX IF NOT EXISTS retries_due ON retries(device, due)")
-            conn.execute("INSERT INTO retries(device,url,payload,due) VALUES(?,?,?,?)",
-                         (device, url, json.dumps(payload), time.time() + 60))
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS retries_due ON retries(device, due)"
+            )
+            conn.execute(
+                "INSERT INTO retries(device,url,payload,due) VALUES(?,?,?,?)",
+                (device, url, json.dumps(payload), time.time() + 60),
+            )
 
     def due(self, device):
         if not self.path.exists():
@@ -33,6 +39,8 @@ class CTOPRetries:
     def finish_attempt(self, row_id, retry):
         with closing(sqlite3.connect(self.path)) as conn, conn:
             if retry:
-                conn.execute("UPDATE retries SET due=? WHERE id=?", (time.time() + 300, row_id))
+                conn.execute(
+                    "UPDATE retries SET due=? WHERE id=?", (time.time() + 300, row_id)
+                )
             else:
                 conn.execute("DELETE FROM retries WHERE id=?", (row_id,))

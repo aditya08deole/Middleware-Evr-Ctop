@@ -194,10 +194,24 @@ class TestLocalDeviceStoreSQLite(unittest.TestCase):
 
     @patch("firebase.firestore_service.FirestoreService")
     def test_newer_remote_status_replaces_stale_local_status(self, mock_fs_class):
-        self.store.add_device({"id": "f1", "last_status": "inactive", "last_error": "old", "last_sync_time": "2026-10-26T06:47:00Z", "last_reading_time": "2026-10-25T00:00:00Z"})
+        self.store.add_device(
+            {
+                "id": "f1",
+                "last_status": "inactive",
+                "last_error": "old",
+                "last_sync_time": "2026-10-26T06:47:00Z",
+                "last_reading_time": "2026-10-25T00:00:00Z",
+            }
+        )
         fs = mock_fs_class.return_value
         fs.is_initialized.return_value = True
-        fs.list_devices.return_value = [{"id": "f1", "last_status": "success", "last_sync_time": "2026-12-16T07:24:00Z"}]
+        fs.list_devices.return_value = [
+            {
+                "id": "f1",
+                "last_status": "success",
+                "last_sync_time": "2026-12-16T07:24:00Z",
+            }
+        ]
         self.assertTrue(self.store.sync_from_firebase())
         device = self.store.get_device_by_id("f1")
         self.assertEqual(device["last_status"], "success")

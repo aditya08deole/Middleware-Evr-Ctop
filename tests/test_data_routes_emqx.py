@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from models import db, Device
 from routes.data_routes import data_bp
 import importlib
+
 scheduler_mod = importlib.import_module("utils.scheduler")
 
 
@@ -72,8 +73,9 @@ def test_fetch_all_routes_emqx_through_real_singleton(app, client):
     mock_emqx = mock.MagicMock()
     mock_emqx.fetch_data.return_value = (True, {"channel": {}, "feeds": []}, None)
 
-    with mock.patch.object(scheduler_mod, "emqx_service", mock_emqx), mock.patch.dict(
-        os.environ, {"USE_FIREBASE": "false"}
+    with (
+        mock.patch.object(scheduler_mod, "emqx_service", mock_emqx),
+        mock.patch.dict(os.environ, {"USE_FIREBASE": "false"}),
     ):
         resp = client.post("/data/fetch-all")
 

@@ -238,7 +238,9 @@ class LocalDeviceStore:
                             )
                         else:
                             conn.execute("DELETE FROM devices WHERE id = ?", (did,))
-                            conn.execute("DELETE FROM stats WHERE device_id = ?", (did,))
+                            conn.execute(
+                                "DELETE FROM stats WHERE device_id = ?", (did,)
+                            )
 
                     # Flush all stats (simpler for now)
                     for did, s in self._stats.items():
@@ -331,12 +333,20 @@ class LocalDeviceStore:
                         # stopped worker's cache must not mask a newer remote status.
                         def _sync_time(value):
                             try:
-                                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-                                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                                dt = datetime.fromisoformat(
+                                    str(value).replace("Z", "+00:00")
+                                )
+                                return (
+                                    dt.replace(tzinfo=timezone.utc)
+                                    if dt.tzinfo is None
+                                    else dt.astimezone(timezone.utc)
+                                )
                             except (TypeError, ValueError):
                                 return datetime.min.replace(tzinfo=timezone.utc)
 
-                        remote_newer = _sync_time(device.get("last_sync_time")) > _sync_time(existing.get("last_sync_time"))
+                        remote_newer = _sync_time(
+                            device.get("last_sync_time")
+                        ) > _sync_time(existing.get("last_sync_time"))
                         for field in _LOCAL_RUNTIME_FIELDS:
                             remote_has_newer_value = remote_newer and (
                                 field in {"last_status", "last_error", "last_sync_time"}
@@ -414,12 +424,19 @@ class LocalDeviceStore:
 
                 payload = {
                     field: dev[field]
-                    for field in ("last_status", "last_sync_time", "last_reading_time", "last_error")
+                    for field in (
+                        "last_status",
+                        "last_sync_time",
+                        "last_reading_time",
+                        "last_error",
+                    )
                     if field in dev
                 }
                 if eid:
                     payload["last_processed_entry_id"] = str(eid)
-                    payload["last_entry_id_timestamp"] = datetime.now(timezone.utc).isoformat()
+                    payload["last_entry_id_timestamp"] = datetime.now(
+                        timezone.utc
+                    ).isoformat()
 
                 s = stats_snapshot.get(did)
                 if s:
@@ -454,7 +471,9 @@ class LocalDeviceStore:
                         self._stats[did]["successful_sends"] -= s["successful_sends"]
                         self._stats[did]["failed_sends"] -= s["failed_sends"]
                 if not batch_failed:
-                    self._meta["last_synced_to_firebase"] = datetime.now(timezone.utc).isoformat()
+                    self._meta["last_synced_to_firebase"] = datetime.now(
+                        timezone.utc
+                    ).isoformat()
                 self._dirty_meta = True
                 return self.flush() and not batch_failed
         except Exception as e:
@@ -522,10 +541,18 @@ class LocalDeviceStore:
                 return
             now = datetime.now(timezone.utc).isoformat()
             previous = device.get("source_check") or {}
-            since = previous.get("since") if previous.get("available") and available else now
+            since = (
+                previous.get("since")
+                if previous.get("available") and available
+                else now
+            )
             device["source_check"] = {
-                "available": bool(available), "checked": now, "since": since or now,
-                "reading": reading_time or previous.get("reading") or device.get("last_reading_time"),
+                "available": bool(available),
+                "checked": now,
+                "since": since or now,
+                "reading": reading_time
+                or previous.get("reading")
+                or device.get("last_reading_time"),
             }
             self._dirty_devices.add(str(device_id))
 

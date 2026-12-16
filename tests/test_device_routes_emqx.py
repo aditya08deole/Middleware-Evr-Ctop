@@ -78,8 +78,9 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         mock_emqx.is_subscribed.side_effect = [False, False, True]
         mock_emqx.subscribe_device.return_value = True
 
-        with patch.object(scheduler_mod, "emqx_service", mock_emqx), patch(
-            "time.sleep", return_value=None
+        with (
+            patch.object(scheduler_mod, "emqx_service", mock_emqx),
+            patch("time.sleep", return_value=None),
         ):
             resp = self.client.post("/devices/dev1/test-connection")
 
@@ -98,8 +99,9 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         mock_emqx.is_subscribed.return_value = False
         mock_emqx.subscribe_device.return_value = True
 
-        with patch.object(scheduler_mod, "emqx_service", mock_emqx), patch(
-            "time.sleep", return_value=None
+        with (
+            patch.object(scheduler_mod, "emqx_service", mock_emqx),
+            patch("time.sleep", return_value=None),
         ):
             resp = self.client.post("/devices/dev1/test-connection")
 

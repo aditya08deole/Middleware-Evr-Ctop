@@ -498,7 +498,11 @@ def delete_device(device_id):
 
 
 def _sync_device_data(device_id, device):
-    from utils.scheduler_firestore import _get_device_lock, _is_permanent_ctop_failure, emqx_service
+    from utils.scheduler_firestore import (
+        _get_device_lock,
+        _is_permanent_ctop_failure,
+        emqx_service,
+    )
 
     lock = _get_device_lock(device_id)
     if not lock.acquire(blocking=False):
@@ -762,7 +766,9 @@ def test_connection(device_id):
             is_connected = emqx_service.is_subscribed(device_id)
 
             if not is_connected:
-                if not emqx_service.is_connected(device_id) and not emqx_service.subscribe_device(device_id, device):
+                if not emqx_service.is_connected(
+                    device_id
+                ) and not emqx_service.subscribe_device(device_id, device):
                     return (
                         jsonify(
                             {

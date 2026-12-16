@@ -69,10 +69,11 @@ def _run(send_result):
 
     mock_local_store = MagicMock()
 
-    with patch.object(sf, "emqx_service", mock_emqx), patch.object(
-        sf, "preprocess_service", mock_preprocess
-    ), patch.object(sf, "ctop_service", mock_ctop), patch.object(
-        sf, "local_device_store", mock_local_store
+    with (
+        patch.object(sf, "emqx_service", mock_emqx),
+        patch.object(sf, "preprocess_service", mock_preprocess),
+        patch.object(sf, "ctop_service", mock_ctop),
+        patch.object(sf, "local_device_store", mock_local_store),
     ):
         sf.process_device("dev1", _emqx_device_data())
 
