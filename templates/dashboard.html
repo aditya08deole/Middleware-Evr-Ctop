@@ -11,7 +11,7 @@
             </h2>
             <p class="text-muted mb-0 d-flex align-items-center" style="font-size: 0.875rem; letter-spacing: 0.02em;">
                 <span class="status-indicator online" aria-hidden="true"></span>
-                Monitor and manage your IoT devices &mdash; updating live
+                Active means the source is connected, including while waiting for a reading. Offline means no reading for 30 minutes; Unknown means the source cannot be verified.
             </p>
         </div>
     </div>
@@ -32,7 +32,7 @@
             <div class="card-title">Device Status</div>
             <div class="status-donut-wrap">
                 <canvas id="status-donut-chart" width="92" height="92"
-                        role="img" aria-label="Donut chart of devices by status: active, error, inactive"></canvas>
+                        role="img" aria-label="Donut chart of devices by telemetry status"></canvas>
                 <div class="status-donut-center">
                     <span id="donut-total">-</span>
                     <small>devices</small>
@@ -42,12 +42,13 @@
                 <button type="button" class="donut-legend-item" onclick="filterDevices('active')" title="Show active devices">
                     <span class="donut-dot donut-dot-success"></span>Active <strong id="donut-count-active">0</strong>
                 </button>
-                <button type="button" class="donut-legend-item" onclick="filterDevices('error')" title="Show devices with errors">
-                    <span class="donut-dot donut-dot-danger"></span>Error <strong id="donut-count-error">0</strong>
+                <button type="button" class="donut-legend-item" onclick="filterDevices('unknown')" title="Show unverified devices">
+                    <span class="donut-dot donut-dot-unknown"></span>Unknown <strong id="donut-count-unknown">0</strong>
                 </button>
                 <button type="button" class="donut-legend-item" onclick="filterDevices('inactive')" title="Show inactive devices">
-                    <span class="donut-dot donut-dot-warning"></span>Inactive <strong id="donut-count-inactive">0</strong>
+                    <span class="donut-dot donut-dot-warning"></span>Offline <strong id="donut-count-inactive">0</strong>
                 </button>
+                <button type="button" class="donut-legend-item" onclick="filterDevices('disabled')" title="Show disabled devices">Disabled <strong id="donut-count-disabled">0</strong></button>
             </div>
         </div>
     </div>
@@ -61,7 +62,7 @@
     </div>
     <div class="col-md-3">
         <div class="stats-card stats-card-clickable text-center text-danger" role="button" tabindex="0"
-             onclick="filterDevices('error')" aria-label="Filter table to devices with errors">
+             onclick="location.href='/logs'" aria-label="View error logs">
             <div class="stats-card-icon stats-card-icon-danger">{{ icon('warning') }}</div>
             <div class="card-title">Error Logs</div>
             <h2 id="error-logs">-</h2>
@@ -86,12 +87,13 @@
                         <button class="device-filter-btn" data-filter="active" onclick="filterDevices('active')">
                             Active <span class="badge rounded-pill bg-success ms-1" id="filter-count-active">0</span>
                         </button>
-                        <button class="device-filter-btn" data-filter="error" onclick="filterDevices('error')">
-                            Errors <span class="badge rounded-pill bg-danger ms-1" id="filter-count-error">0</span>
+                        <button class="device-filter-btn" data-filter="unknown" onclick="filterDevices('unknown')">
+                            Unknown <span class="badge rounded-pill unknown-count ms-1" id="filter-count-unknown">0</span>
                         </button>
                         <button class="device-filter-btn" data-filter="inactive" onclick="filterDevices('inactive')">
-                            Inactive <span class="badge rounded-pill bg-warning text-dark ms-1" id="filter-count-inactive">0</span>
+                            Offline <span class="badge rounded-pill bg-warning text-dark ms-1" id="filter-count-inactive">0</span>
                         </button>
+                        <button class="device-filter-btn" data-filter="disabled" onclick="filterDevices('disabled')">Disabled <span class="badge rounded-pill bg-secondary ms-1" id="filter-count-disabled">0</span></button>
                     </div>
                 </div>
                 <a href="/add-device" class="btn btn-sm btn-success rounded-pill px-3">
@@ -140,7 +142,7 @@
                                 <th class="sortable-col" data-sort="type">Device Type <i class="bi bi-arrow-down-up small text-muted"></i></th>
                                 <th>Source / Channel</th>
                                 <th class="sortable-col" data-sort="status">Status <i class="bi bi-arrow-down-up small text-muted"></i></th>
-                                <th class="sortable-col" data-sort="sync">Last Sync <i class="bi bi-arrow-down-up small text-muted"></i></th>
+                                <th class="sortable-col" data-sort="sync">Last Pipeline Sync <i class="bi bi-arrow-down-up small text-muted"></i></th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
@@ -204,10 +206,10 @@ function initStatusDonutChart() {
     statusDonutChart = new Chart(canvas, {
         type: 'doughnut',
         data: {
-            labels: ['Active', 'Error', 'Inactive'],
+            labels: ['Active', 'Offline', 'Unknown', 'Disabled'],
             datasets: [{
-                data: [0, 0, 0],
-                backgroundColor: ['#34C759', '#FF3B30', '#FF9500'],
+                data: [0, 0, 0, 0],
+                backgroundColor: ['#34C759', '#FF9500', '#AF52DE', '#8E8E93'],
                 borderColor: 'rgba(255, 255, 255, 0.9)',
                 borderWidth: 2,
                 hoverOffset: 4
@@ -230,18 +232,20 @@ initStatusDonutChart();
 // Called by RealtimeDashboard.updateDevices() every poll with the exact
 // same active/error/inactive counts driving the filter pills below, so the
 // donut can never disagree with the table it's summarizing.
-window.updateStatusDonut = function (active, error, inactive) {
+window.updateStatusDonut = function (active, inactive, unknown, disabled) {
     const totalEl = document.getElementById('donut-total');
-    if (totalEl) totalEl.textContent = active + error + inactive;
+    if (totalEl) totalEl.textContent = active + inactive + unknown + disabled;
     const activeEl = document.getElementById('donut-count-active');
     if (activeEl) activeEl.textContent = active;
-    const errorEl = document.getElementById('donut-count-error');
-    if (errorEl) errorEl.textContent = error;
+    const unknownEl = document.getElementById('donut-count-unknown');
+    if (unknownEl) unknownEl.textContent = unknown;
+    const disabledEl = document.getElementById('donut-count-disabled');
+    if (disabledEl) disabledEl.textContent = disabled;
     const inactiveEl = document.getElementById('donut-count-inactive');
     if (inactiveEl) inactiveEl.textContent = inactive;
 
     if (statusDonutChart) {
-        statusDonutChart.data.datasets[0].data = [active, error, inactive];
+        statusDonutChart.data.datasets[0].data = [active, inactive, unknown, disabled];
         statusDonutChart.update();
     }
 };

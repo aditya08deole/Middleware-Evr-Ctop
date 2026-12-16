@@ -324,6 +324,18 @@ def delete_device(device_id):
 
 
 def _sync_device_data(device):
+    from utils.scheduler import _get_device_lock
+
+    lock = _get_device_lock(device.id)
+    if not lock.acquire(blocking=False):
+        return False, "Device sync already in progress", []
+    try:
+        return _sync_locked(device)
+    finally:
+        lock.release()
+
+
+def _sync_locked(device):
     """Core pipeline: fetch → preprocess → transform → send to CTOP"""
     device_id = device.id
     data_source = getattr(device, "data_source", "thingspeak") or "thingspeak"
@@ -368,11 +380,15 @@ def _sync_device_data(device):
     # Step 4: Send each payload to CTOP
     results = []
     success_count = 0
-    for payload in transformed_data:
+    for entry, payload in zip(processed_data, transformed_data):
         result = ctop_service.send_to_ctop(device_id, payload=payload)
         results.append(result)
         if isinstance(result, dict) and result.get("success"):
             success_count += 1
+            if data_source != "emqx":
+                thingspeak_service.mark_delivered(device, entry.get("entry_id"))
+        else:
+            break
 
     # Update sync timestamp
     device.updated_at = datetime.utcnow()
@@ -390,6 +406,9 @@ def _sync_device_data(device):
             # buffer stuck pending forever.
             emqx_service.confirm_consumed(device_id)
 
+    for result in results:
+        if not result.get("success"):
+            return False, result.get("error") or "CTOP delivery failed", results
     return True, None, results
 
 

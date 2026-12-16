@@ -25,6 +25,8 @@ venv/
 env/
 ENV/
 .venv
+.tools/
+release-bundles/
 
 # Flask
 instance/

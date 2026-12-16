@@ -53,7 +53,7 @@ def _is_permanent_ctop_failure(error_message):
     if not match:
         return False
     code = int(match.group(1))
-    return 400 <= code < 500 and code != 429
+    return 400 <= code < 500 and code not in (408, 429)
 
 
 def _ctop_backoff_seconds(consecutive_failures):
@@ -124,6 +124,13 @@ def process_device(device_id, device_data):
                 device_id, device_data
             )
 
+        source_available = success and (data_source != "emqx" or emqx_service.is_subscribed(device_id))
+        source_feeds = (raw_data or {}).get("feeds") or []
+        observed_time = (raw_data or {}).get("latest_reading_time")
+        if source_feeds and not observed_time:
+            observed_time = source_feeds[-1].get("created_at")
+        local_device_store.record_source_check(device_id, source_available, observed_time)
+
         if not success:
             logger.error(
                 f"Failed to fetch data for device {device_data.get('name')}: {error}"
@@ -164,11 +171,15 @@ def process_device(device_id, device_data):
 
         now_utc = datetime.now(timezone.utc)
         if latest_reading_time:
+            if latest_reading_time.tzinfo is None:
+                latest_reading_time = latest_reading_time.replace(tzinfo=timezone.utc)
             age_minutes = (now_utc - latest_reading_time).total_seconds() / 60
             logger.info(
                 f"Fetched fresh data for device {device_data.get('name')} (reading time: {latest_reading_time.isoformat()})"
             )
             if age_minutes > STALENESS_THRESHOLD_MINUTES:
+                if data_source == "emqx":
+                    emqx_service.confirm_consumed(device_id)
                 logger.info(
                     f"Device {device_data.get('name')} data is stale ({age_minutes:.1f} min old > {STALENESS_THRESHOLD_MINUTES} min). "
                     f"Marking INACTIVE."
@@ -239,6 +250,8 @@ def process_device(device_id, device_data):
                 )
                 return
 
+            if stored_dt.tzinfo is None:
+                stored_dt = stored_dt.replace(tzinfo=timezone.utc)
             age_minutes = (now_utc - stored_dt).total_seconds() / 60
             if age_minutes > STALENESS_THRESHOLD_MINUTES:
                 logger.info(
@@ -294,6 +307,9 @@ def process_device(device_id, device_data):
             return
 
         if not processed_data:
+            if data_source == "emqx":
+                logger.warning("MQTT reading for %s contained no processable fields", device_id)
+                emqx_service.confirm_consumed(device_id)
             # Fresh data was fetched but preprocessing produced no entries.
             # No send was attempted, so don't overwrite last_status — see
             # the idle-tick branch above for why.
@@ -379,6 +395,8 @@ def process_device(device_id, device_data):
             )
 
         if not new_transformed_data:
+            if data_source == "emqx":
+                emqx_service.confirm_consumed(device_id)
             # Silently skip if there's no new data (to prevent terminal spam every 15s).
             #
             # This is the main cause of the dashboard flashing "success" for
@@ -450,8 +468,9 @@ def process_device(device_id, device_data):
                 latest_entry_id = str(
                     new_processed_data[i].get("entry_id", latest_entry_id)
                 )
-            elif isinstance(results, dict):
-                last_send_error = results.get("error")
+            else:
+                last_send_error = (results or {}).get("error") or "CTOP delivery failed"
+                break
 
         logger.info(
             f"Sent {success_count}/{len(new_transformed_data)} NEW payloads to CTOP for device {device_data.get('name')}"
@@ -459,7 +478,7 @@ def process_device(device_id, device_data):
 
         # Track the consecutive-failure streak that the backoff check above
         # and the needs_attention UI flag both depend on.
-        new_consecutive_failures = 0 if success_count > 0 else consecutive_failures + 1
+        new_consecutive_failures = consecutive_failures + 1 if last_send_error else 0
         needs_attention = new_consecutive_failures >= CTOP_ATTENTION_THRESHOLD
         local_device_store.update_device_fields(
             device_id,
@@ -482,7 +501,7 @@ def process_device(device_id, device_data):
         # error message (e.g. "HTTP 503: ...") was previously lost — the
         # device would show status 'error' with no explanation anywhere in
         # the UI. Set it explicitly, and clear it on success.
-        final_status = "success" if success_count > 0 else "error"
+        final_status = "error" if last_send_error else "success"
         local_device_store.update_entry_id(
             device_id,
             latest_entry_id,
@@ -554,7 +573,15 @@ def process_device_safe(device_id, device_data):
         )
         return
     try:
-        process_device(device_id, device_data)
+        latest = local_device_store.get_device_by_id(device_id)
+        device = latest if isinstance(latest, dict) else device_data
+        if device.get("is_active", True):
+            ctop_service.retry_pending(device_id, device)
+        if device.get("data_source") == "emqx":
+            emqx_service.drain_available(device_id, lambda: process_device(
+                device_id, local_device_store.get_device_by_id(device_id) or device))
+        else:
+            process_device(device_id, device)
     finally:
         lock.release()
 

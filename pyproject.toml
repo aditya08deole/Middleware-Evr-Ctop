@@ -32,7 +32,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# These two are standalone operational scripts, not part of the package.
+# These are standalone operational scripts, not part of the package.
 # They must call load_dotenv() BEFORE importing any project module, because
 # utils/* and services/* read configuration at import time — moving those
 # imports to the top of the file (what E402 asks for) would make them read
@@ -42,6 +42,7 @@ ignore = [
 "fetch_exact_node_data.py" = ["E402"]
 "get_device_report.py" = ["E402"]
 "scripts/apply_new_ctop_nodes.py" = ["E402"]
+"scripts/local_preview.py" = ["E402"]
 # Tests legitimately redefine fixtures and import inside functions to keep
 # module import side effects out of collection.
 "tests/*" = ["F811", "E402"]

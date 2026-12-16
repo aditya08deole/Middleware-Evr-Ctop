@@ -93,8 +93,8 @@ def add_device():
 
     device_data = DeviceModel(
         name=encrypted_data["name"],
-        channel_id=encrypted_data["channel_id"],
-        api_key=encrypted_data["api_key"],
+        channel_id=encrypted_data.get("channel_id", ""),
+        api_key=encrypted_data.get("api_key", ""),
         ctop_url_1=encrypted_data["ctop_url_1"],
         ctop_url_2=encrypted_data.get("ctop_url_2"),
         ctop_targets=encrypted_data.get("ctop_targets") or [],
@@ -498,6 +498,27 @@ def delete_device(device_id):
 
 
 def _sync_device_data(device_id, device):
+    from utils.scheduler_firestore import _get_device_lock, _is_permanent_ctop_failure, emqx_service
+
+    lock = _get_device_lock(device_id)
+    if not lock.acquire(blocking=False):
+        return False, "Device sync already in progress", []
+    try:
+        cached = local_device_store.get_device_by_id(device_id)
+        if isinstance(cached, dict):
+            device = cached
+        success, error, results = _sync_locked(device_id, device)
+        if device.get("data_source") == "emqx":
+            if success or _is_permanent_ctop_failure(error):
+                emqx_service.confirm_consumed(device_id)
+            else:
+                emqx_service.rollback_fetch(device_id)
+        return success, error, results
+    finally:
+        lock.release()
+
+
+def _sync_locked(device_id, device):
     """Core pipeline: fetch → preprocess → transform → send to CTOP"""
 
     # Step 1: Fetch data — route by data source platform
@@ -588,7 +609,8 @@ def _sync_device_data(device_id, device):
                 new_processed_data[i].get("entry_id", latest_entry_id)
             )
         else:
-            last_send_error = result.get("error")
+            last_send_error = result.get("error") or "CTOP delivery failed"
+            break
 
     # This previously marked last_status="success" and send_success=True
     # unconditionally, regardless of whether any of the sends above actually
@@ -599,7 +621,7 @@ def _sync_device_data(device_id, device):
     # the real outcome the same way utils/scheduler_firestore.py's
     # process_device() does.
     success_count = sum(1 for r in results if r.get("success"))
-    final_status = "success" if success_count > 0 else "error"
+    final_status = "error" if last_send_error else "success"
 
     local_device_store.update_entry_id(
         device_id, latest_entry_id, last_status=final_status
@@ -610,7 +632,7 @@ def _sync_device_data(device_id, device):
         )
     local_device_store.increment_device_stats(device_id, send_success=success_count > 0)
 
-    if success_count == 0:
+    if last_send_error:
         return False, last_send_error or "CTOP rejected all payloads", results
 
     return True, None, results
@@ -737,10 +759,10 @@ def test_connection(device_id):
             # is_connected() reflects an actual broker CONNACK (rc==0), not
             # just that a client object was created — a client can exist
             # while still mid-handshake or after the broker rejected it.
-            is_connected = emqx_service.is_connected(device_id)
+            is_connected = emqx_service.is_subscribed(device_id)
 
             if not is_connected:
-                if not emqx_service.subscribe_device(device_id, device):
+                if not emqx_service.is_connected(device_id) and not emqx_service.subscribe_device(device_id, device):
                     return (
                         jsonify(
                             {
@@ -754,7 +776,7 @@ def test_connection(device_id):
                 # window to actually ack the connection before reporting.
                 for _ in range(15):
                     time.sleep(0.2)
-                    if emqx_service.is_connected(device_id):
+                    if emqx_service.is_subscribed(device_id):
                         is_connected = True
                         break
 
@@ -765,7 +787,7 @@ def test_connection(device_id):
                             "success": False,
                             "error": (
                                 f'MQTT client started but broker at {device.get("emqx_broker_url")}:'
-                                f'{device.get("emqx_port", 1883)} has not acknowledged the connection — '
+                                f'{device.get("emqx_port", 1883)} has not acknowledged the topic subscription — '
                                 "check credentials, broker URL/port, and TLS settings."
                             ),
                         }

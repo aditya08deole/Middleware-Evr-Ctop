@@ -78,35 +78,36 @@ jobs:
     environment: production
     env:
       DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ctop-middleware' }}
-      IMAGE_TAG: ${{ github.sha }}
+      DEPLOY_TAG: ${{ github.sha }}
     steps:
       - name: Check the deployment directory is set up
         run: |
           set -euo pipefail
-          if [ ! -d "$DEPLOY_DIR/.git" ]; then
-            echo "::error::$DEPLOY_DIR is not a git clone of this repository."
-            echo "See the PREREQUISITES comment at the top of this workflow."
+          if [ ! -d "$DEPLOY_DIR" ]; then
+            echo "::error::$DEPLOY_DIR does not exist. Install the deployment ZIP first."
             exit 1
           fi
+          for secret in .env encryption.key service-account-key.json; do
+            if [ ! -s "$DEPLOY_DIR/$secret" ]; then
+              echo "::error::Required deployment secret is missing: $DEPLOY_DIR/$secret"
+              exit 1
+            fi
+          done
 
-      - name: Fetch this exact commit
+      - name: Overlay the verified commit while preserving server secrets and state
         run: |
           set -euo pipefail
-          cd "$DEPLOY_DIR"
-          git fetch --prune origin
-          # Deploy the commit that triggered this run, not whatever main
-          # points at by the time the job starts.
-          git checkout --detach "${{ github.sha }}"
-          git reset --hard "${{ github.sha }}"
-          # Remove stale build artefacts but NEVER the untracked secrets or
-          # the SQLite mirror: -x would delete .env, encryption.key,
-          # service-account-key.json and instance/. Hence plain -fd with
-          # explicit excludes.
-          git clean -fd \
-            -e .env \
-            -e encryption.key \
-            -e service-account-key.json \
-            -e instance
+          tar -C "$GITHUB_WORKSPACE" \
+            --exclude='./.git' \
+            --exclude='./.env' \
+            --exclude='./encryption.key' \
+            --exclude='./service-account-key.json' \
+            --exclude='./instance' \
+            --exclude='./backups' \
+            --exclude='./.deploy-state' \
+            --exclude='./release-bundles' \
+            --exclude='./.tools' \
+            -cf - . | tar -C "$DEPLOY_DIR" -xf -
 
       # scripts/deploy.sh does the whole sequence: preflight, record the
       # running tag, build a SHA-tagged image, start it, wait for /health,

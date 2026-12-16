@@ -40,26 +40,19 @@ with app.app_context():
 PY
 fi
 
-# Worker count from the CPU allocation instead of a hardcoded 4, which was
-# simultaneously too many for a 1-2 core VPS (context thrashing) and too few
-# for a larger box. Capped at 8: this process is I/O-bound on HTTP and MQTT,
-# so past a point extra workers add memory and contention, not throughput.
-#
-# Only ONE worker ever owns the APScheduler jobs and the MQTT clients —
-# whichever wins the exclusive lock in utils/proc_lock.py. The rest only
-# serve HTTP. That guard is what makes multiple workers safe here at all.
-if [ -z "${GUNICORN_WORKERS:-}" ]; then
-    CPUS=$(python -c 'import os; print(len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))')
-    GUNICORN_WORKERS=$(( CPUS * 2 + 1 ))
-    [ "$GUNICORN_WORKERS" -gt 8 ] && GUNICORN_WORKERS=8
-    echo "Detected ${CPUS} CPU(s) -> ${GUNICORN_WORKERS} gunicorn workers (override with GUNICORN_WORKERS)."
-else
-    echo "Using GUNICORN_WORKERS=${GUNICORN_WORKERS} from the environment."
+# Device state, scheduler and MQTT buffers live in process memory. Separate
+# workers cannot safely share them, even though a lock prevents duplicate
+# schedulers. A single worker with threads keeps all requests in the owner
+# process while still allowing concurrent I/O-bound requests.
+if [ "${GUNICORN_WORKERS:-1}" != "1" ]; then
+    echo "WARNING: GUNICORN_WORKERS=${GUNICORN_WORKERS} is unsafe with the in-memory device store; using one worker." >&2
 fi
+GUNICORN_WORKERS=1
 
 exec gunicorn \
     --bind "0.0.0.0:${PORT:-8090}" \
     --workers "${GUNICORN_WORKERS}" \
+    --threads "${GUNICORN_THREADS:-8}" \
     --timeout "${GUNICORN_TIMEOUT:-120}" \
     --graceful-timeout "${GUNICORN_GRACEFUL_TIMEOUT:-25}" \
     --keep-alive 5 \

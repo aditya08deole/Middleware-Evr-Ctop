@@ -1,4 +1,5 @@
-from flask import Blueprint, jsonify
+import os
+from flask import Blueprint, jsonify, request
 from models import Log, ProcessedData
 from services import ThingSpeakService, PreprocessService, CTOPService
 import concurrent.futures
@@ -62,21 +63,9 @@ def fetch_all_devices():
             results = {}
             for device in devices:
                 try:
-                    if getattr(device, "data_source", "thingspeak") == "emqx":
-                        # Use the real EMQXService singleton (owns the actual
-                        # MQTT client/message buffers) instead of a fresh
-                        # EMQXService() — a throwaway instance has no clients
-                        # or buffers of its own, so fetch_data() could never
-                        # see any data a live MQTT subscription had received.
-                        from utils.scheduler_firestore import emqx_service
+                    from routes.device_routes import _sync_device_data
 
-                        success, raw_data, error = emqx_service.fetch_data(
-                            device.id, device.to_dict_with_credentials()
-                        )
-                    else:
-                        success, raw_data, error = thingspeak_service.fetch_data(
-                            device.id
-                        )
+                    success, error, _ = _sync_device_data(device)
                     results[str(device.id)] = {
                         "success": success,
                         "error": error,
@@ -108,16 +97,14 @@ def fetch_all_devices():
 @data_bp.route("/logs", methods=["GET"])
 def get_all_logs():
     """Get all logs with optional filtering"""
-    limit = 100
-    log_type = None
-    device_id = None
-
-    # Get query parameters
-    from flask import request
-
-    limit = request.args.get("limit", 100, type=int)
+    limit = max(1, min(request.args.get("limit", 100, type=int), 1000))
     log_type = request.args.get("type")
-    device_id = request.args.get("device_id", type=int)
+    device_id = request.args.get("device_id")
+    if os.environ.get("USE_FIREBASE", "false").lower() == "true":
+        from firebase.firestore_service import FirestoreService
+
+        logs = FirestoreService().get_logs(device_id=device_id, log_type=log_type, limit=limit)
+        return jsonify({"success": True, "data": logs})
 
     query = Log.query
 
@@ -135,10 +122,13 @@ def get_all_logs():
 @data_bp.route("/processed", methods=["GET"])
 def get_processed_data():
     """Get processed data with optional filtering"""
-    from flask import request
+    limit = max(1, min(request.args.get("limit", 100, type=int), 1000))
+    device_id = request.args.get("device_id")
+    if os.environ.get("USE_FIREBASE", "false").lower() == "true":
+        from firebase.firestore_service import FirestoreService
 
-    limit = request.args.get("limit", 100, type=int)
-    device_id = request.args.get("device_id", type=int)
+        rows = FirestoreService().get_processed_data(device_id=device_id, limit=limit)
+        return jsonify({"success": True, "data": rows})
 
     query = ProcessedData.query
 
@@ -163,27 +153,9 @@ def get_stats():
 
         fs = FirestoreService()
 
-        if fs.is_initialized():
-            devices = fs.list_devices(limit=1000)
-            total_devices = len(devices)
-            active_devices = sum(1 for d in devices if d.get("is_active", False))
-
-            logs = fs.get_logs(limit=1000)
-            total_logs = len(logs)
-            error_logs = sum(1 for log in logs if log.get("status") == "error")
-
-            return jsonify(
-                {
-                    "success": True,
-                    "data": {
-                        "total_devices": total_devices,
-                        "active_devices": active_devices,
-                        "total_logs": total_logs,
-                        "error_logs": error_logs,
-                        "total_processed": 0,  # Firestore doesn't have processed data table
-                    },
-                }
-            )
+        if not fs.is_initialized():
+            return jsonify({"success": False, "error": "Firestore unavailable"}), 503
+        return jsonify({"success": True, "data": fs.get_stats()})
 
     # Fallback to SQLite
     from models import Device

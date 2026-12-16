@@ -1,4 +1,4 @@
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, current_app
 from firebase.firestore_service import FirestoreService
 from datetime import datetime, timedelta
 import os
@@ -166,40 +166,26 @@ def get_data_volume():
 def get_device_status():
     """Get device status distribution for charts"""
     try:
-        # Use the real-time local mirror (updated every scheduler tick)
-        # rather than querying Firestore directly, which only reflects the
-        # last hourly sync — and classify the same way the dashboard does:
-        # is_active is an admin on/off flag, last_status is the scheduler's
-        # runtime health value, and they're deliberately not conflated (a
-        # disabled device is 'inactive' regardless of its last recorded
-        # status; an enabled device is bucketed by last_status).
+        # Match the dashboard's telemetry status, including unknown.
         from utils.device_cache import device_cache
 
         devices = device_cache.get_devices(active_only=False)
 
-        active_count = 0
-        error_count = 0
-        inactive_count = 0
-
+        from utils.telemetry_status import scheduler_status
+        monitor = current_app.extensions.get('telemetry_monitor')
+        counts = {'online': 0, 'offline': 0, 'unknown': 0, 'disabled': 0}
         for device in devices:
-            if not device.get("is_active", True):
-                inactive_count += 1
-                continue
-            status = str(device.get("last_status") or "").lower()
-            if status in ("error", "failed"):
-                error_count += 1
-            elif status == "success":
-                active_count += 1
-            else:
-                inactive_count += 1
+            status = monitor.status(device) if monitor else scheduler_status(device)
+            counts[status] += 1
 
         return jsonify(
             {
                 "success": True,
                 "data": {
-                    "active": active_count,
-                    "error": error_count,
-                    "inactive": inactive_count,
+                    "active": counts['online'],
+                    "inactive": counts['offline'],
+                    "unknown": counts['unknown'],
+                    "disabled": counts['disabled'],
                 },
             }
         )

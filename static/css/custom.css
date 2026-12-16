@@ -630,6 +630,8 @@ h1, h2, h3, h4, h5, h6 {
 
 .donut-dot-success { background: var(--ios-green); }
 .donut-dot-danger { background: var(--ios-red); }
+.donut-dot-unknown { background: #AF52DE; }
+.unknown-count { background: #6B21A8; color: #fff; }
 .donut-dot-warning { background: var(--ios-orange); }
 
 /* Icon chip above each stat tile's label — gives the row a visual anchor
@@ -1084,12 +1086,15 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 .status-detail {
+    display: block;
     margin-top: 2px;
     max-width: 220px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    color: #566174;
+    font-size: 0.75rem;
 }
+
+tr[data-status-bucket="unknown"] .status-detail { color: #6B21A8; }
 
 /* Sortable column headers */
 .sortable-col:hover {

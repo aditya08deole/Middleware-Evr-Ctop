@@ -49,6 +49,13 @@ backup: ## Back up encryption.key, the Firebase key and the SQLite mirror
 watchdog: ## Check now whether deliveries to CTOP are failing
 	@bash scripts/watchdog.sh
 
+preview: ## Install local dependencies and start the dashboard on localhost
+	@bash scripts/preview.sh
+
+preview-tunnel: ## Start localhost dashboard and print a temporary public link
+	@bash scripts/preview.sh --tunnel
+
+
 preflight: ## Verify secrets, permissions and Docker before starting
 	@bash scripts/preflight.sh
 

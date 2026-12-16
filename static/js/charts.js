@@ -76,7 +76,7 @@ class DashboardCharts {
                     data: [data.success || 0, data.failure || 0, data.pending || 0],
                     backgroundColor: [
                         '#10b981',
-                        '#ef4444',
+                        '#AF52DE',
                         '#f59e0b'
                     ],
                     borderWidth: 0,
@@ -163,11 +163,13 @@ class DashboardCharts {
         this.charts[canvasId] = new Chart(ctx, {
             type: 'pie',
             data: {
-                labels: ['Active', 'Inactive'],
+                labels: ['Active', 'Offline', 'Unknown', 'Disabled'],
                 datasets: [{
-                    data: [data.active || 0, data.inactive || 0],
+                    data: [data.active || 0, data.inactive || 0, data.unknown || 0, data.disabled || 0],
                     backgroundColor: [
                         '#10b981',
+                        '#f59e0b',
+                        '#ef4444',
                         '#64748b'
                     ],
                     borderWidth: 0,

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import requests
 import time
 from urllib3.util.retry import Retry
@@ -73,6 +75,10 @@ class ThingSpeakService:
             channel_id = device.channel_id
             api_key = device.api_key
             device_id_key = str(device_id)
+            from models.processed_data_model import DeliveryCursor
+
+            progress = db.session.get(DeliveryCursor, device_id)
+            sql_cursor = progress.entry_id if progress and progress.channel_id == str(channel_id) else 0
 
         # Decrypt API key if using Firebase
         if self.use_firebase and api_key:
@@ -97,6 +103,33 @@ class ThingSpeakService:
                 response.raise_for_status()
 
                 data = response.json()
+                if not isinstance(data, dict) or not isinstance(data.get("feeds"), list):
+                    return False, None, "ThingSpeak returned an invalid channel feed"
+                cursor = (device_data.get("last_processed_entry_id") if device_data
+                          else sql_cursor)
+                try:
+                    cursor = int(cursor or 0)
+                except (TypeError, ValueError):
+                    cursor = 0
+                head = data["feeds"][-1] if data["feeds"] else {}
+                if cursor > 0 and int(head.get("entry_id") or 0) > cursor + 1:
+                    # Read ThingSpeak's maximum page and process the next
+                    # bounded batch after the durable delivery cursor.
+                    response = self.session.get(url, params={"api_key": api_key, "results": 8000},
+                                                timeout=self.timeout)
+                    response.raise_for_status()
+                    window = response.json()
+                    if not isinstance(window, dict) or not isinstance(window.get("feeds"), list):
+                        return False, None, "ThingSpeak returned an invalid channel feed"
+                    fresh = []
+                    for reading in window["feeds"]:
+                        if int(reading["entry_id"]) > cursor:
+                            fresh.append(reading)
+                    if fresh:
+                        fresh.sort(key=lambda reading: int(reading["entry_id"]))
+                        data["feeds"] = fresh[:10]
+                data["latest_reading_time"] = head.get("created_at")
+
 
                 # DUPLICATE DETECTION:
                 # In Firestore mode, do NOT filter here. The scheduler's own dedup
@@ -110,15 +143,17 @@ class ThingSpeakService:
                 if device_data:
                     filtered_data = data
                 else:
-                    filtered_data = self._filter_duplicate_entries(device_id_key, data)
+                    filtered_data = self._filter_duplicate_entries(device_id_key, data, sql_cursor)
                     self._log_fetch(
                         device, url, response.status_code, filtered_data, None
                     )
 
                 return True, filtered_data, None
 
+            except (ValueError, TypeError, KeyError) as e:
+                return False, None, f"Invalid ThingSpeak feed ({type(e).__name__})"
             except requests.exceptions.RequestException as e:
-                last_error = str(e)
+                last_error = f"ThingSpeak request failed ({type(e).__name__})"
                 status_code = getattr(getattr(e, "response", None), "status_code", None)
                 if not device_data:
                     self._log_fetch(
@@ -164,7 +199,15 @@ class ThingSpeakService:
                 f"FETCH ERROR [Device {device_id}]: {error_message} (Code: {response_code})"
             )
 
-    def _filter_duplicate_entries(self, device_id, data):
+    @staticmethod
+    def mark_delivered(device, entry_id):
+        from models.processed_data_model import DeliveryCursor
+
+        if entry_id is not None:
+            db.session.merge(DeliveryCursor(device_id=device.id, channel_id=str(device.channel_id),
+                                            entry_id=int(entry_id)))
+
+    def _filter_duplicate_entries(self, device_id, data, cursor=None):
         """
         Filter out entries that have already been processed for this device.
         Uses in-memory tracking (works for both SQLite and Firestore modes).
@@ -181,11 +224,10 @@ class ThingSpeakService:
             return data
 
         # Get last processed entry_id from in-memory tracker
-        last_processed_entry_id = self.device_last_entry_id.get(device_id)
+        last_processed_entry_id = self.device_last_entry_id.get(device_id) if cursor is None else cursor
 
         # Filter feeds using <= comparison to skip all old entries
         filtered_feeds = []
-        latest_entry_id = last_processed_entry_id
 
         for feed in data.get("feeds", []):
             entry_id = str(feed.get("entry_id", ""))
@@ -209,19 +251,8 @@ class ThingSpeakService:
 
             filtered_feeds.append(feed)
 
-            # Track the highest entry_id we've seen
-            try:
-                if latest_entry_id is None or int(entry_id) > int(latest_entry_id):
-                    latest_entry_id = entry_id
-            except (ValueError, TypeError):
-                latest_entry_id = entry_id
-
-        # Update in-memory tracker with the latest entry_id
-        if latest_entry_id:
-            self.device_last_entry_id[device_id] = latest_entry_id
-
         # Return data with filtered feeds
-        return {"channel": data.get("channel"), "feeds": filtered_feeds}
+        return {**data, "feeds": filtered_feeds}
 
     def _get_logger(self):
         """Get logger instance"""

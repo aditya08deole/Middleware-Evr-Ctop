@@ -39,6 +39,7 @@ IMAGE_NAME="ctop-middleware"
 DO_ROLLBACK=1
 SKIP_TESTS=0
 TARGET_REF=""
+DEPLOY_TAG="${DEPLOY_TAG:-}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -70,6 +71,16 @@ wait_for_health() {
     return 0
 }
 
+wait_for_dashboard() {
+    local timeout="$1" deadline
+    deadline=$(( $(date +%s) + timeout ))
+    until curl --fail --silent --location "${DASHBOARD_URL:-http://localhost:8090/}" >/dev/null 2>&1; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then return 1; fi
+        sleep 3
+    done
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 step "1/8  Preflight"
 bash scripts/preflight.sh
@@ -81,7 +92,10 @@ if [ -n "$TARGET_REF" ]; then
     git checkout --detach "$TARGET_REF"
     ok "checked out $TARGET_REF"
 fi
-if git rev-parse --git-dir >/dev/null 2>&1; then
+if [ -n "$DEPLOY_TAG" ]; then
+    NEW_TAG="$DEPLOY_TAG"
+    ok "using externally supplied release tag: ${NEW_TAG}"
+elif git rev-parse --git-dir >/dev/null 2>&1; then
     NEW_TAG="$(git rev-parse --short=12 HEAD)"
     if ! git diff --quiet || ! git diff --cached --quiet; then
         NEW_TAG="${NEW_TAG}-dirty-$(date +%H%M%S)"
@@ -139,8 +153,8 @@ ok "containers started"
 
 # ---------------------------------------------------------------------------
 step "7/8  Waiting up to ${HEALTH_TIMEOUT}s for ${HEALTH_URL}"
-if wait_for_health "$HEALTH_TIMEOUT"; then
-    ok "healthy"
+if wait_for_health "$HEALTH_TIMEOUT" && wait_for_dashboard 30; then
+    ok "health endpoint and dashboard route are responding"
 else
     err "DEPLOY FAILED: ${IMAGE_NAME}:${NEW_TAG} did not become healthy within ${HEALTH_TIMEOUT}s."
     echo "--- last 60 log lines ---" >&2
@@ -165,7 +179,7 @@ else
         exit 1
     fi
     IMAGE_TAG="$ROLLBACK_TAG" docker compose up -d --remove-orphans
-    if wait_for_health "$HEALTH_TIMEOUT"; then
+    if wait_for_health "$HEALTH_TIMEOUT" && wait_for_dashboard 30; then
         echo "$ROLLBACK_TAG" > "$STATE_DIR/current-tag"
         ok "rolled back successfully; ${IMAGE_NAME}:${ROLLBACK_TAG} is healthy"
         err "The deploy of ${NEW_TAG} FAILED and was reverted. Service is up on ${ROLLBACK_TAG}."

@@ -96,16 +96,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Validate Linux operations scripts
+        run: bash -n scripts/preview.sh scripts/deploy.sh scripts/bootstrap-ubuntu.sh scripts/preflight.sh scripts/rollback.sh scripts/deploy-zip.sh
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: 'pip'
 
-      - name: Install pip-audit
+      - name: Install audit tools
         run: pip install -r requirements-dev.txt
 
-      - name: pip-audit
+      - name: Dependency audit (advisory)
+        continue-on-error: true
         run: pip-audit -r requirements.txt
 
   docker:

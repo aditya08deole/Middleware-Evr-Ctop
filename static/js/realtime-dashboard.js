@@ -15,6 +15,8 @@ class RealtimeDashboard {
         this.sortDirection = 'asc';
         this.abortController = null;
         this.visibilityHandler = null;
+        this.lastDevices = [];
+        this.lastSuccessfulFetch = 0;
     }
 
     /**
@@ -58,6 +60,9 @@ class RealtimeDashboard {
     }
 
     async fetchData() {
+        if (this.lastSuccessfulFetch && Date.now() - this.lastSuccessfulFetch > 15000) {
+            this.updateDevices(this.lastDevices.map(d => ({...d, telemetry_status: 'unknown', telemetry_reason: 'Dashboard cannot verify the server connection.'})));
+        }
         // Cancel any still-in-flight request before starting a new one —
         // without this, a slow response can resolve after a newer one
         // already rendered and overwrite the table with stale data.
@@ -69,12 +74,17 @@ class RealtimeDashboard {
             const result = await response.json();
 
             if (result.success) {
+                this.lastSuccessfulFetch = Date.now();
+                this.lastDevices = result.stats.active_devices_list || [];
                 this.updateStats(result.stats);
-                this.updateDevices(result.stats.active_devices_list || []);
+                this.updateDevices(this.lastDevices);
+            } else {
+                this.updateDevices(this.lastDevices.map(d => ({...d, telemetry_status: 'unknown', telemetry_reason: 'Dashboard cannot verify the server connection.'})));
             }
         } catch (error) {
             if (error.name !== 'AbortError') {
                 console.error('[Dashboard] Fetch error:', error);
+                this.updateDevices(this.lastDevices.map(d => ({...d, telemetry_status: 'unknown', telemetry_reason: 'Dashboard cannot verify the server connection.'})));
             }
         }
     }
@@ -213,20 +223,13 @@ class RealtimeDashboard {
         const tbody = document.getElementById('devices-body');
         if (!tbody) return;
 
-        // Single, exhaustive, mutually-exclusive classification so
-        // All === Active + Error + Inactive always adds up. is_active is an
-        // admin on/off config flag; last_status is the scheduler's runtime
-        // health value — they're different things and must not be conflated
-        // (see device_detail.html, which already renders them as two
-        // separate badges). A device with no last_status yet (never synced)
-        // falls into 'inactive' rather than being invisible to every filter.
-        const isDevActive = (d) => d.is_active !== false && d.is_active !== 'false' && d.is_active !== 0;
+        // Connectivity comes from recent telemetry, not a previous pipeline result.
         const getStatusBucket = (d) => {
-            if (!isDevActive(d)) return 'inactive'; // admin-disabled
-            const status = d.last_status ? String(d.last_status).toLowerCase() : null;
-            if (status === 'error' || status === 'failed') return 'error';
-            if (status === 'success') return 'active';
-            return 'inactive'; // stale ('inactive' from the scheduler) or never synced yet
+            const status = d.telemetry_status;
+            if (status === 'online') return 'active';
+            if (status === 'offline') return 'inactive';
+            if (status === 'disabled') return 'disabled';
+            return 'unknown';
         };
 
         const formatSyncTime = (isoString) => {
@@ -240,7 +243,16 @@ class RealtimeDashboard {
 
         // Status detail and needs-attention inline text have been removed.
         // Errors are surfaced via the status badge colour and in the Logs page.
-        const formatStatusDetail = () => '';
+        const formatStatusDetail = (device) => {
+            const reason = device.telemetry_reason ? this.escapeHtml(device.telemetry_reason) : '';
+            const date = device.telemetry_last_reading ? new Date(device.telemetry_last_reading) : null;
+            const lastReading = date && !isNaN(date.getTime()) && device.telemetry_status === 'offline'
+                ? `Last reading: ${this.escapeHtml(date.toLocaleString())}` : '';
+            const reportDate = device.telemetry_offline_reported_at ? new Date(device.telemetry_offline_reported_at) : null;
+            const reportedAt = reportDate && !isNaN(reportDate.getTime()) && device.telemetry_status === 'offline'
+                ? `Last reported offline: ${this.escapeHtml(reportDate.toLocaleString())}` : '';
+            return [reason, reportedAt, lastReading].filter(Boolean).map(text => `<span class="status-detail">${text}</span>`).join('');
+        };
 
         // Calculate filter tab counter badges accurately — these three are
         // an exhaustive partition of `devices`, so countAll always equals
@@ -248,7 +260,8 @@ class RealtimeDashboard {
         // both were computed from the same is_active-only check).
         const countAll = devices.length;
         const countActive = devices.filter(d => getStatusBucket(d) === 'active').length;
-        const countError = devices.filter(d => getStatusBucket(d) === 'error').length;
+        const countUnknown = devices.filter(d => getStatusBucket(d) === 'unknown').length;
+        const countDisabled = devices.filter(d => getStatusBucket(d) === 'disabled').length;
         const countInactive = devices.filter(d => getStatusBucket(d) === 'inactive').length;
 
         // Update UI pill counts
@@ -256,13 +269,15 @@ class RealtimeDashboard {
         if (elAll) elAll.textContent = countAll;
         const elActive = document.getElementById('filter-count-active');
         if (elActive) elActive.textContent = countActive;
-        const elError = document.getElementById('filter-count-error');
-        if (elError) elError.textContent = countError;
+        const elUnknown = document.getElementById('filter-count-unknown');
+        if (elUnknown) elUnknown.textContent = countUnknown;
+        const elDisabled = document.getElementById('filter-count-disabled');
+        if (elDisabled) elDisabled.textContent = countDisabled;
         const elInactive = document.getElementById('filter-count-inactive');
         if (elInactive) elInactive.textContent = countInactive;
 
         if (typeof window.updateStatusDonut === 'function') {
-            window.updateStatusDonut(countActive, countError, countInactive);
+            window.updateStatusDonut(countActive, countInactive, countUnknown, countDisabled);
         }
 
         if (devices.length === 0) {
@@ -281,20 +296,11 @@ class RealtimeDashboard {
         devices.forEach(device => {
             let row = tbody.querySelector(`tr[data-device-id="${device.id}"]`);
             const statusBucket = getStatusBucket(device);
-            const hasError = statusBucket === 'error';
-            // Both "genuinely never processed a reading" (last_status was
-            // never set — e.g. a new device missing required config like
-            // tank_height, so preprocessing silently produces nothing to
-            // send) and "went stale" (explicit last_status: 'inactive')
-            // used to render identically as orange 'status-pending' — making
-            // "quietly waiting on missing setup" indistinguishable from
-            // "was working, now just hasn't reported in a while". Only the
-            // former gets the distinct purple 'status-unconfigured' class.
             const statusClass = statusBucket === 'active' ? 'status-success' :
-                               hasError ? 'status-error' :
-                               !device.last_status ? 'status-unconfigured' : 'status-pending';
+                               statusBucket === 'inactive' ? 'status-pending' : 'status-unconfigured';
             const lastSyncHtml = formatSyncTime(device.last_sync_time);
-            const statusText = (device.last_status || 'pending').toUpperCase();
+            const statusText = statusBucket === 'inactive' && device.telemetry_offline_reported_at
+                ? 'OFFLINE (LAST REPORTED)' : ({active: 'ACTIVE', inactive: 'OFFLINE', disabled: 'DISABLED', unknown: 'UNKNOWN'})[statusBucket];
             
             const isEmqx = device.data_source === 'emqx';
             const safeName = this.escapeHtml(device.name);
@@ -307,7 +313,7 @@ class RealtimeDashboard {
                 `<span class="badge bg-primary me-1">ThingSpeak</span><code>${safeChannelId}</code>`;
 
             const needsAttentionHtml = ''; // Removed: alert triangle icon next to device name
-            const statusDetailHtml = formatStatusDetail(); // Always empty — errors shown via status badge & logs
+            const statusDetailHtml = formatStatusDetail(device);
             const platformValue = isEmqx ? 'emqx' : 'thingspeak';
             const syncSortValue = device.last_sync_time || '';
 

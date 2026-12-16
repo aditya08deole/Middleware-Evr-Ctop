@@ -7,6 +7,7 @@ from urllib3.util.retry import Retry
 from models import db, Device
 from config import Config
 import os
+from services.ctop_retries import CTOPRetries
 
 # Registry of named CTOP hosts (base URL only, e.g. "https://ctop.iiit.ac.in")
 # that a device's ctop_targets entries reference by host_id instead of
@@ -55,7 +56,8 @@ def as_bearer(token):
 class CTOPService:
     """Service for sending data to CTOP API endpoints"""
 
-    def __init__(self):
+    def __init__(self, retry_path=None):
+        self.retries = CTOPRetries(retry_path)
         self.timeout = Config.CTOP_TIMEOUT
         self.max_retries = Config.CTOP_MAX_RETRIES
         self.retry_delay = Config.CTOP_RETRY_DELAY
@@ -92,7 +94,19 @@ class CTOPService:
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
 
-    def send_to_ctop(self, device_id, device_data=None, payload=None):
+    @staticmethod
+    def _retriable(result):
+        code = (result.get("response") or {}).get("status_code")
+        return code is None or code in (408, 429) or code >= 500
+
+    def retry_pending(self, device_id, device_data=None):
+        key = f"{self.use_firebase}:{device_id}"
+        for row_id, url, raw_payload in self.retries.due(key):
+            reply = self.send_to_ctop(device_id, device_data, json.loads(raw_payload), only_url=url)
+            retry = not reply.get("success") and self._retriable(reply)
+            self.retries.finish_attempt(row_id, retry)
+
+    def send_to_ctop(self, device_id, device_data=None, payload=None, *, only_url=None):
         """
         Send data to CTOP endpoints for a specific device
 
@@ -197,6 +211,11 @@ class CTOPService:
             if url and url not in seen_urls:
                 seen_urls.add(url)
                 targets.append((url, auth_header))
+        if only_url is not None:
+            targets = [(url, header) for url, header in targets if url == only_url]
+            if not targets:
+                logging.getLogger(__name__).warning("Removed CTOP destination for device %s; cancelling its retry", device_id)
+                return {"success": False, "error": "Destination removed", "response": {"status_code": 410}}
         if not targets:
             return {"error": "No CTOP URL configured"}
 
@@ -231,6 +250,9 @@ class CTOPService:
         failed = [r for r in per_url_results if not r["success"]]
 
         if failed and overall_success:
+            for result in failed:
+                if self._retriable(result):
+                    self.retries.enqueue(f"{self.use_firebase}:{device_id}", result["url"], payload)
             # At least one endpoint took the data, so the pipeline can still
             # advance — but a partial failure must not vanish silently.
             failed_summary = ", ".join(f"{r['url']} ({r['error']})" for r in failed)
@@ -266,13 +288,14 @@ class CTOPService:
 
         for attempt in range(self.max_retries):
             try:
-                # Use allow_redirects=True to handle 3xx
+                # Redirects can turn a POST into a GET and falsely report
+                # a successful page load as delivered sensor data.
                 response = self.session.post(
                     url,
                     data=json.dumps(payload),
                     headers=headers,
                     timeout=self.timeout,
-                    allow_redirects=True,
+                    allow_redirects=False,
                 )
 
                 response_data = {
@@ -313,7 +336,7 @@ class CTOPService:
                 # e.g. a 404 "node token not found" will not start succeeding
                 # by resending the identical payload a moment later. Stop
                 # burning attempts and wall-clock time on it.
-                if 400 <= response.status_code < 500 and response.status_code != 429:
+                if 300 <= response.status_code < 500 and response.status_code not in (408, 429):
                     return False, last_response_data, last_error
 
             except requests.exceptions.Timeout:

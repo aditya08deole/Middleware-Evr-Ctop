@@ -111,6 +111,7 @@ def process_device(device_id):
             success, raw_data, error = thingspeak_service.fetch_data(device_id)
 
         if not success:
+            _record_source_check(device, False)
             logger.error(f"Failed to fetch data for device {device.name}: {error}")
             if data_source == "emqx":
                 emqx_service.rollback_fetch(device_id)
@@ -119,6 +120,13 @@ def process_device(device_id):
             device.last_sync_time = datetime.utcnow()
             db.session.commit()
             return
+
+        _record_source_check(
+            device,
+            data_source != "emqx" or emqx_service.is_subscribed(device_id),
+            (raw_data.get("feeds") or [{}])[-1].get("created_at")
+            if raw_data and raw_data.get("feeds") else None,
+        )
 
         logger.info(f"Fetched data for device {device.name}")
 
@@ -145,12 +153,16 @@ def process_device(device_id):
 
         now_utc = datetime.now(timezone.utc)
         if latest_reading_time:
+            if latest_reading_time.tzinfo is None:
+                latest_reading_time = latest_reading_time.replace(tzinfo=timezone.utc)
             age_minutes = (now_utc - latest_reading_time).total_seconds() / 60
             if age_minutes > STALENESS_THRESHOLD_MINUTES:
                 logger.info(
                     f"Device {device.name} data is stale ({age_minutes:.1f} min "
                     f"old > {STALENESS_THRESHOLD_MINUTES} min). Marking INACTIVE."
                 )
+                if data_source == "emqx":
+                    emqx_service.confirm_consumed(device_id)
                 device.last_status = "inactive"
                 device.last_error = None
                 device.last_sync_time = datetime.utcnow()
@@ -285,7 +297,7 @@ def process_device(device_id):
             return
 
         success_count = 0
-        sent_entry_ids = []
+        last_send_error = None
 
         for i, payload in enumerate(transformed_data):
             if i >= len(processed_data):
@@ -300,8 +312,8 @@ def process_device(device_id):
             # Check if it was successful (results is a dict with success field)
             if isinstance(results, dict) and results.get("success"):
                 success_count += 1
-                if entry_id:
-                    sent_entry_ids.append(entry_id)
+                if data_source != "emqx":
+                    thingspeak_service.mark_delivered(device, entry_id)
                 logger.debug(
                     f"Device {device_id}: Successfully sent entry_id={entry_id}"
                 )
@@ -309,6 +321,8 @@ def process_device(device_id):
                 logger.warning(
                     f"Device {device_id}: Failed to send entry_id={entry_id}, result={results}"
                 )
+                last_send_error = (results or {}).get("error") or "CTOP delivery failed"
+                break
 
         logger.info(
             f"Sent {success_count}/{len(transformed_data)} payloads to CTOP for device {device.name}"
@@ -317,7 +331,7 @@ def process_device(device_id):
         # Track the consecutive-failure streak that the backoff check above
         # and the needs_attention UI flag both depend on.
         device.consecutive_failures = (
-            0 if success_count > 0 else consecutive_failures + 1
+            consecutive_failures + 1 if last_send_error else 0
         )
         device.needs_attention = device.consecutive_failures >= CTOP_ATTENTION_THRESHOLD
         device.last_ctop_attempt_time = now
@@ -331,15 +345,15 @@ def process_device(device_id):
             )
 
         # Update device status
-        device.last_status = "success" if success_count > 0 else "warning"
-        if success_count > 0:
-            device.last_error = None
+        device.last_status = "warning" if last_send_error else "success"
+        device.last_error = last_send_error
         device.last_sync_time = datetime.utcnow()
         db.session.commit()
 
         # Confirm EMQX buffer consumption on any success, rollback on total failure
         if data_source == "emqx":
-            if success_count > 0:
+            from utils.scheduler_firestore import _is_permanent_ctop_failure
+            if success_count > 0 or _is_permanent_ctop_failure(last_send_error):
                 emqx_service.confirm_consumed(device_id)
             else:
                 emqx_service.rollback_fetch(device_id)
@@ -352,6 +366,27 @@ def process_device(device_id):
         device.last_error = str(e)
         device.last_sync_time = datetime.utcnow()
         db.session.commit()
+
+
+def _record_source_check(device, available, reading_at=None):
+    from models.processed_data_model import SourceCheck
+    from datetime import timezone
+
+    now = datetime.utcnow()
+    previous = db.session.get(SourceCheck, device.id)
+    since = previous.connected_since if previous and previous.available and available else now
+    reading = None
+    if reading_at:
+        try:
+            reading = datetime.fromisoformat(str(reading_at).replace("Z", "+00:00"))
+            if reading.tzinfo:
+                reading = reading.astimezone(timezone.utc).replace(tzinfo=None)
+        except ValueError:
+            reading = None
+    db.session.merge(SourceCheck(device_id=device.id, available=bool(available),
+                                 checked_at=now, reading_at=reading,
+                                 connected_since=since))
+    db.session.commit()
 
 
 def _get_device_lock(device_id):
@@ -384,11 +419,17 @@ def process_device_safe(device_id):
         )
         return
     try:
-        if _app is not None:
-            with _app.app_context():
+        from contextlib import nullcontext
+
+        with (_app.app_context() if _app is not None else nullcontext()):
+            device = db.session.get(Device, device_id)
+            if not device or not device.is_active:
+                return
+            ctop_service.retry_pending(device_id)
+            if device.data_source == "emqx":
+                emqx_service.drain_available(device_id, lambda: process_device(device_id))
+            else:
                 process_device(device_id)
-        else:
-            process_device(device_id)
     finally:
         lock.release()
 

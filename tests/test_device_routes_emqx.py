@@ -55,7 +55,7 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         self, mock_get_device
     ):
         mock_emqx = MagicMock()
-        mock_emqx.is_connected.return_value = True
+        mock_emqx.is_subscribed.return_value = True
 
         with patch.object(scheduler_mod, "emqx_service", mock_emqx):
             resp = self.client.post("/devices/dev1/test-connection")
@@ -74,7 +74,8 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         # First call (pre-subscribe check): not connected. Then it becomes
         # connected on the second poll, simulating the broker ack landing
         # a little after subscribe_device() returns.
-        mock_emqx.is_connected.side_effect = [False, False, True]
+        mock_emqx.is_connected.return_value = False
+        mock_emqx.is_subscribed.side_effect = [False, False, True]
         mock_emqx.subscribe_device.return_value = True
 
         with patch.object(scheduler_mod, "emqx_service", mock_emqx), patch(
@@ -93,7 +94,8 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         acks (wrong credentials, wrong URL, ACL denial) must NOT be reported
         as a successful connection just because a client object was created."""
         mock_emqx = MagicMock()
-        mock_emqx.is_connected.return_value = False
+        mock_emqx.is_connected.return_value = True
+        mock_emqx.is_subscribed.return_value = False
         mock_emqx.subscribe_device.return_value = True
 
         with patch.object(scheduler_mod, "emqx_service", mock_emqx), patch(
@@ -104,12 +106,13 @@ class TestEMQXTestConnectionRoute(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         data = resp.get_json()
         self.assertFalse(data["success"])
-        self.assertIn("has not acknowledged the connection", data["error"])
+        self.assertIn("has not acknowledged the topic subscription", data["error"])
 
     @patch.object(local_device_store, "get_device_by_id", return_value=EMQX_DEVICE)
     def test_client_start_failure_reports_failure(self, mock_get_device):
         mock_emqx = MagicMock()
         mock_emqx.is_connected.return_value = False
+        mock_emqx.is_subscribed.return_value = False
         mock_emqx.subscribe_device.return_value = False
 
         with patch.object(scheduler_mod, "emqx_service", mock_emqx):

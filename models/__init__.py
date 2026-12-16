@@ -8,6 +8,6 @@ db = SQLAlchemy()
 # reordering.
 from .device_model import Device  # noqa: E402
 from .log_model import Log  # noqa: E402
-from .processed_data_model import ProcessedData  # noqa: E402
+from .processed_data_model import ProcessedData, DeliveryCursor, SourceCheck  # noqa: E402
 
-__all__ = ["db", "Device", "Log", "ProcessedData"]
+__all__ = ["db", "Device", "Log", "ProcessedData", "DeliveryCursor", "SourceCheck"]

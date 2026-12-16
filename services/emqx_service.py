@@ -12,7 +12,7 @@ import threading
 import time
 import logging
 import os
-from collections import deque
+from services.mqtt_queue import MQTTQueue
 from datetime import datetime, timezone
 from config import Config
 
@@ -27,7 +27,7 @@ class EMQXService:
     the latest buffered data in ThingSpeak-compatible format.
     """
 
-    def __init__(self):
+    def __init__(self, queue_path=None):
         self.use_firebase = os.environ.get("USE_FIREBASE", "false").lower() == "true"
 
         if self.use_firebase:
@@ -35,11 +35,13 @@ class EMQXService:
 
             self.encryption_service = get_encryption_service()
 
-        # Per-device message buffer: {device_id: deque([messages])}
-        # Using deque with maxlen for automatic oldest-message eviction (no copy overhead)
-        self._message_buffers = {}
+        self._queue = MQTTQueue(queue_path)
+        self._pending = {}
+        self._ack_count = {}
+        self._active_triggers = set()
+        self._sources = {}
+        self._subscribed = set()
         self._buffer_lock = threading.Lock()
-        self._max_buffer_size = Config.EMQX_MESSAGE_BUFFER_SIZE
 
         # Active MQTT clients: {device_id: mqtt.Client}
         self._clients = {}
@@ -183,6 +185,7 @@ class EMQXService:
                 f"ctop/{device_id}/status", payload="offline", qos=1, retain=True
             )
 
+            source = json.dumps([self.use_firebase, str(device_id), broker_url, port, topic])
             # Set callbacks (using closures to capture device_id)
             def on_connect(client, userdata, flags, rc, properties=None):
                 rc_val = rc if isinstance(rc, int) else rc.value
@@ -213,6 +216,13 @@ class EMQXService:
                     for c in codes
                     if (c if isinstance(c, int) else getattr(c, "value", 1)) >= 128
                 ]
+                with self._clients_lock:
+                    if self._clients.get(str(device_id)) is not client:
+                        return
+                    if codes and not failed:
+                        self._subscribed.add(str(device_id))
+                    else:
+                        self._subscribed.discard(str(device_id))
                 if failed:
                     logger.error(
                         f"[EMQX] Device {device_name} ({device_id}): "
@@ -229,25 +239,10 @@ class EMQXService:
                     payload = json.loads(payload_str)
 
                     # Add receive timestamp if not present
-                    if "created_at" not in payload:
-                        payload["created_at"] = datetime.now(timezone.utc).strftime(
-                            "%Y-%m-%dT%H:%M:%SZ"
-                        )
-
-                    with self._buffer_lock:
-                        dev_id = str(device_id)
-                        if dev_id not in self._message_buffers:
-                            self._message_buffers[dev_id] = deque(
-                                maxlen=self._max_buffer_size
-                            )
-                        self._message_buffers[dev_id].append(payload)
-
-                    logger.debug(
-                        f"[EMQX] Device {device_name} ({device_id}): "
-                        f"Received message on '{msg.topic}' "
-                        f"(buffer size: {len(self._message_buffers.get(str(device_id), []))}) "
-                        f"payload={payload}"
-                    )
+                    if not isinstance(payload, dict):
+                        raise ValueError("MQTT reading must be a JSON object")
+                    payload.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+                    self._queue.append(source, self._mqtt_message_to_feed(payload, str(device_id)))
 
                     # Process instantly instead of waiting for the next scheduler
                     # tick — MQTT is push-based, so a new reading should reach
@@ -267,6 +262,9 @@ class EMQXService:
             def on_disconnect(client, userdata, flags, rc, properties=None):
                 rc_val = rc if isinstance(rc, int) else rc.value
                 with self._clients_lock:
+                    if self._clients.get(str(device_id)) is not client:
+                        return
+                    self._subscribed.discard(str(device_id))
                     self._connection_state[str(device_id)] = False
                 if rc_val != 0:
                     logger.warning(
@@ -291,6 +289,7 @@ class EMQXService:
             # would let that callback's True state get clobbered back to False by
             # this same dict write racing behind it.
             with self._clients_lock:
+                self._sources[str(device_id)] = source
                 self._clients[str(device_id)] = client
                 self._connection_state[str(device_id)] = False
 
@@ -338,6 +337,12 @@ class EMQXService:
         app context pushed.
         """
 
+        key = str(device_id)
+        with self._buffer_lock:
+            if key in self._active_triggers:
+                return
+            self._active_triggers.add(key)
+
         def _run():
             try:
                 use_firebase = os.environ.get("USE_FIREBASE", "false").lower() == "true"
@@ -360,9 +365,11 @@ class EMQXService:
                     f"[EMQX] Instant-process trigger failed for {device_name} ({device_id}): {e}"
                 )
 
-        threading.Thread(
-            target=_run, daemon=True, name=f"emqx-instant-{device_id}"
-        ).start()
+            finally:
+                with self._buffer_lock:
+                    self._active_triggers.discard(key)
+
+        threading.Thread(target=_run, daemon=True, name=f"emqx-instant-{device_id}").start()
 
     def unsubscribe_device(self, device_id):
         """
@@ -374,6 +381,8 @@ class EMQXService:
         device_id_str = str(device_id)
 
         with self._clients_lock:
+            self._subscribed.discard(device_id_str)
+            self._sources.pop(device_id_str, None)
             client = self._clients.pop(device_id_str, None)
             self._connection_state.pop(device_id_str, None)
 
@@ -390,7 +399,7 @@ class EMQXService:
                 )
 
         with self._buffer_lock:
-            self._message_buffers.pop(device_id_str, None)
+            self._pending.pop(device_id_str, None)
 
         with self._schema_lock:
             self._device_field_schemas.pop(device_id_str, None)
@@ -420,6 +429,7 @@ class EMQXService:
         # Check if client is connected
         with self._clients_lock:
             client = self._clients.get(device_id_str)
+            source = self._sources.get(device_id_str)
 
         if not client:
             # Try to auto-subscribe if device_data is available
@@ -440,72 +450,41 @@ class EMQXService:
                 )
             return False, None, "No active MQTT subscription for this device"
 
-        # Drain the message buffer into a pending state
+        # One row per delivery keeps permanent rejection or a transient failure
+        # on one reading from acknowledging unrelated readings.
         with self._buffer_lock:
-            buf = self._message_buffers.get(device_id_str)
-            if buf:
-                messages = list(buf)
-                buf.clear()
-            else:
-                messages = []
-
-            # Store drained messages in a pending key so they can be rolled back
-            pending_key = f"_pending_{device_id_str}"
-            self._message_buffers[pending_key] = deque(
-                messages, maxlen=self._max_buffer_size
-            )
-
-        if not messages:
-            # No new messages — return empty feeds (not an error)
-            return (
-                True,
-                {"channel": {"id": device_id_str, "name": device_name}, "feeds": []},
-                None,
-            )
-
-        # Convert MQTT messages to ThingSpeak-compatible feed format
-        feeds = []
-        for msg in messages:
-            feed = self._mqtt_message_to_feed(msg, device_id_str)
+            feed = self._queue.first(source)
             if feed:
-                feeds.append(feed)
-
-        logger.info(
-            f"[EMQX] Device {device_name} ({device_id}): "
-            f"Fetched {len(feeds)} new messages from buffer"
-        )
-
-        return (
-            True,
-            {"channel": {"id": device_id_str, "name": device_name}, "feeds": feeds},
-            None,
-        )
+                self._pending[device_id_str] = (source, feed["entry_id"])
+        return True, {"channel": {"id": device_id_str, "name": device_name},
+                      "feeds": [feed] if feed else []}, None
 
     def confirm_consumed(self, device_id):
-        """Clear the pending buffer after successful downstream processing."""
-        device_id_str = str(device_id)
-        pending_key = f"_pending_{device_id_str}"
         with self._buffer_lock:
-            self._message_buffers.pop(pending_key, None)
+            pending = self._pending.get(str(device_id))
+            if pending:
+                self._queue.acknowledge(*pending)
+                del self._pending[str(device_id)]
+                self._ack_count[str(device_id)] = self._ack_count.get(str(device_id), 0) + 1
+
+    def drain_available(self, device_id, process_one):
+        key = str(device_id)
+        for _ in range(max(1, Config.EMQX_MESSAGE_BUFFER_SIZE)):
+            with self._buffer_lock:
+                before = self._ack_count.get(key, 0)
+            process_one()
+            with self._buffer_lock:
+                if before == self._ack_count.get(key, 0):
+                    break
 
     def rollback_fetch(self, device_id):
-        """Restore drained messages back to the main buffer on downstream failure."""
-        device_id_str = str(device_id)
-        pending_key = f"_pending_{device_id_str}"
+        # The reading is already on disk, including after a process restart.
         with self._buffer_lock:
-            pending = self._message_buffers.pop(pending_key, None)
-            if pending:
-                if device_id_str not in self._message_buffers:
-                    self._message_buffers[device_id_str] = deque(
-                        maxlen=self._max_buffer_size
-                    )
-                # Prepend rolled-back messages before any new arrivals
-                new_buf = deque(pending, maxlen=self._max_buffer_size)
-                new_buf.extend(self._message_buffers[device_id_str])
-                self._message_buffers[device_id_str] = new_buf
-                logger.warning(
-                    f"[EMQX] Device {device_id}: Rolled back {len(pending)} messages to buffer"
-                )
+            self._pending.pop(str(device_id), None)
+
+    def is_subscribed(self, device_id):
+        with self._clients_lock:
+            return str(device_id) in self._subscribed
 
     def _mqtt_message_to_feed(self, mqtt_msg, device_id):
         """
@@ -533,17 +512,6 @@ class EMQXService:
             "created_at", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         )
         feed["created_at"] = created_at
-
-        # Generate a synthetic entry_id from timestamp
-        # Use epoch seconds as a monotonically increasing ID
-        try:
-            if isinstance(created_at, str):
-                dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            else:
-                dt = created_at
-            feed["entry_id"] = str(int(dt.timestamp()))
-        except (ValueError, TypeError, AttributeError):
-            feed["entry_id"] = str(int(time.time()))
 
         # First copy all original message keys to feed (excluding metadata)
         skip_keys = {"created_at", "timestamp", "entry_id", "device_id", "id"}
@@ -632,12 +600,9 @@ class EMQXService:
             connected = [d for d in active_clients if self._connection_state.get(d)]
             pending = [d for d in active_clients if not self._connection_state.get(d)]
 
-        with self._buffer_lock:
-            buffer_sizes = {
-                k: len(v)
-                for k, v in self._message_buffers.items()
-                if not k.startswith("_pending_")
-            }
+            sources = dict(self._sources)
+        counts = self._queue.counts()
+        buffer_sizes = {did: counts.get(source, 0) for did, source in sources.items()}
 
         return {
             "active_connections": len(active_clients),

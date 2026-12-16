@@ -98,6 +98,8 @@ class LocalDeviceStore:
         self._lock = threading.RLock()
         self._dirty_devices = set()  # Track which device IDs need flushing
         self._dirty_meta = False
+        self._sync_to_lock = threading.Lock()
+        self._disk_flushes = 0
 
         # In-memory representation for O(1) reads
         self._devices: Dict[str, Dict] = {}
@@ -198,7 +200,6 @@ class LocalDeviceStore:
                 time.sleep(10)  # Flush every 10 seconds if dirty
                 if self._dirty_devices or self._dirty_meta:
                     self.flush()
-                    self._consecutive_flush_errors = 0  # Reset on success
             except Exception as e:
                 self._consecutive_flush_errors += 1
                 logger.error(
@@ -213,7 +214,7 @@ class LocalDeviceStore:
         """Flush in-memory changes to SQLite."""
         with self._lock:
             if not self._dirty_devices and not self._dirty_meta:
-                return
+                return True
 
             try:
                 with sqlite3.connect(self._db_path) as conn:
@@ -224,7 +225,6 @@ class LocalDeviceStore:
                                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                                 (k, str(v)),
                             )
-                        self._dirty_meta = False
 
                     # Flush dirty devices
                     for did in list(self._dirty_devices):
@@ -238,6 +238,7 @@ class LocalDeviceStore:
                             )
                         else:
                             conn.execute("DELETE FROM devices WHERE id = ?", (did,))
+                            conn.execute("DELETE FROM stats WHERE device_id = ?", (did,))
 
                     # Flush all stats (simpler for now)
                     for did, s in self._stats.items():
@@ -253,8 +254,14 @@ class LocalDeviceStore:
 
                     conn.commit()
                     self._dirty_devices.clear()
+                    self._dirty_meta = False
+                    self._disk_flushes += 1
+                    self._consecutive_flush_errors = 0
+                    return True
             except Exception as e:
+                self._consecutive_flush_errors += 1
                 logger.error(f"[LocalStore] Flush error: {e}")
+                return False
 
     # ------------------------------------------------------------------
     # FIREBASE SYNC
@@ -277,6 +284,7 @@ class LocalDeviceStore:
             "consecutive_failures",
             "needs_attention",
             "last_ctop_attempt_time",
+            "source_check",
         }
 
         try:
@@ -319,9 +327,22 @@ class LocalDeviceStore:
                             except (ValueError, TypeError):
                                 pass
 
-                        # Preserve local runtime fields (they're updated every 15s locally)
+                        # A local worker normally has the freshest runtime data, but a
+                        # stopped worker's cache must not mask a newer remote status.
+                        def _sync_time(value):
+                            try:
+                                dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                                return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                            except (TypeError, ValueError):
+                                return datetime.min.replace(tzinfo=timezone.utc)
+
+                        remote_newer = _sync_time(device.get("last_sync_time")) > _sync_time(existing.get("last_sync_time"))
                         for field in _LOCAL_RUNTIME_FIELDS:
-                            if field in existing:
+                            remote_has_newer_value = remote_newer and (
+                                field in {"last_status", "last_error", "last_sync_time"}
+                                or (field == "last_reading_time" and device.get(field))
+                            )
+                            if field in existing and not remote_has_newer_value:
                                 device[field] = existing[field]
 
                     new_devices[did] = device
@@ -333,13 +354,16 @@ class LocalDeviceStore:
                     timezone.utc
                 ).isoformat()
                 self._dirty_meta = True
-                self.flush()
-            return True
+                return self.flush()
         except Exception as e:
             logger.error(f"[LocalStore] Sync from Firebase failed: {e}")
             return False
 
     def sync_to_firebase(self) -> bool:
+        with self._sync_to_lock:
+            return self._push_snapshot()
+
+    def _push_snapshot(self) -> bool:
         try:
             from firebase.firestore_service import FirestoreService
 
@@ -348,7 +372,7 @@ class LocalDeviceStore:
                 return False
 
             with self._lock:
-                devices = list(self._devices.values())
+                devices = [dict(device) for device in self._devices.values()]
                 stats_snapshot = {did: dict(s) for did, s in self._stats.items()}
 
             if not devices:
@@ -357,9 +381,11 @@ class LocalDeviceStore:
             batch = fs.get_batch()
             batch_ids = []
             committed_ids = []
+            batch_failed = False
             from google.cloud import firestore
 
             def _flush_batch():
+                nonlocal batch_failed
                 # A single device deleted on the Firestore side (while still
                 # present locally) makes batch.update() raise NOT_FOUND for
                 # the whole batch. Previously that exception propagated to
@@ -373,6 +399,7 @@ class LocalDeviceStore:
                     fs.commit_batch(batch)
                     committed_ids.extend(batch_ids)
                 except Exception as batch_err:
+                    batch_failed = True
                     logger.error(
                         f"[LocalStore] Sync-to-Firebase batch failed "
                         f"({len(batch_ids)} device(s), e.g. a device deleted "
@@ -382,15 +409,17 @@ class LocalDeviceStore:
             for dev in devices:
                 did = dev.get("id")
                 eid = dev.get("last_processed_entry_id")
-                if not did or not eid:
+                if not did:
                     continue
 
                 payload = {
-                    "last_processed_entry_id": str(eid),
-                    "last_entry_id_timestamp": datetime.now(timezone.utc).isoformat(),
-                    "last_status": dev.get("last_status", "success"),
-                    "last_sync_time": dev.get("last_sync_time"),
+                    field: dev[field]
+                    for field in ("last_status", "last_sync_time", "last_reading_time", "last_error")
+                    if field in dev
                 }
+                if eid:
+                    payload["last_processed_entry_id"] = str(eid)
+                    payload["last_entry_id_timestamp"] = datetime.now(timezone.utc).isoformat()
 
                 s = stats_snapshot.get(did)
                 if s:
@@ -403,6 +432,8 @@ class LocalDeviceStore:
                     if s["failed_sends"] > 0:
                         payload["failed_sends"] = firestore.Increment(s["failed_sends"])
 
+                if not payload:
+                    continue
                 fs.update_device(did, payload, batch=batch)
                 batch_ids.append(did)
                 if len(batch_ids) >= 450:
@@ -422,12 +453,10 @@ class LocalDeviceStore:
                         self._stats[did]["fetches"] -= s["fetches"]
                         self._stats[did]["successful_sends"] -= s["successful_sends"]
                         self._stats[did]["failed_sends"] -= s["failed_sends"]
-                self._meta["last_synced_to_firebase"] = datetime.now(
-                    timezone.utc
-                ).isoformat()
+                if not batch_failed:
+                    self._meta["last_synced_to_firebase"] = datetime.now(timezone.utc).isoformat()
                 self._dirty_meta = True
-                self.flush()
-            return True
+                return self.flush() and not batch_failed
         except Exception as e:
             logger.error(f"[LocalStore] Sync to Firebase failed: {e}")
             return False
@@ -438,15 +467,14 @@ class LocalDeviceStore:
 
     def add_device(self, device_data: Dict) -> bool:
         """Add a new device to the local mirror and flush to disk."""
-        did = str(device_data.get("id"))
-        if not did:
+        if device_data.get("id") in (None, ""):
             return False
+        did = str(device_data["id"])
 
         with self._lock:
             self._devices[did] = device_data
             self._dirty_devices.add(did)
-            self.flush()  # Ensure persistence for new devices
-            return True
+            return self.flush()
 
     def delete_device(self, device_id: str) -> bool:
         """Remove a device from the local mirror and flush to disk."""
@@ -459,8 +487,7 @@ class LocalDeviceStore:
                 )  # flush() handles deletions if ID not in _devices
                 if did in self._stats:
                     del self._stats[did]
-                self.flush()
-                return True
+                return self.flush()
         return False
 
     # ------------------------------------------------------------------
@@ -487,6 +514,21 @@ class LocalDeviceStore:
     # in-memory index. They rely on _background_flush_loop() picking up
     # `_dirty_devices`/`_dirty_meta` within 10 seconds instead — an
     # intentional durability/throughput tradeoff, not an oversight.
+    def record_source_check(self, device_id, available, reading_time=None):
+        """Track source availability independently of downstream delivery."""
+        with self._lock:
+            device = self._devices.get(str(device_id))
+            if device is None:
+                return
+            now = datetime.now(timezone.utc).isoformat()
+            previous = device.get("source_check") or {}
+            since = previous.get("since") if previous.get("available") and available else now
+            device["source_check"] = {
+                "available": bool(available), "checked": now, "since": since or now,
+                "reading": reading_time or previous.get("reading") or device.get("last_reading_time"),
+            }
+            self._dirty_devices.add(str(device_id))
+
     def update_entry_id(
         self,
         device_id: str,
@@ -580,7 +622,7 @@ class LocalDeviceStore:
                 s.get("failed_sends", 0) for s in self._stats.values()
             )
             in_memory_updates = len(self._dirty_devices)
-            disk_flushes = 0  # Approximation: tracked via flush calls
+            disk_flushes = self._disk_flushes
 
             return {
                 "total_devices": total_devices,

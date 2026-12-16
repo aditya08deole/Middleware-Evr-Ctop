@@ -9,10 +9,9 @@
 #     sudo sh` — an unpinned remote script executed as root. This uses
 #     Docker's official apt repository and signing key instead.
 #   * quick-deploy.sh expected .env, encryption.key and the Firebase key to
-#     be BUNDLED IN A ZIP alongside the code, so production credentials
-#     travelled through chat and laptops with no way to revoke them. This
-#     script never transports secrets; it verifies they are already present
-#     and tells you exactly what is missing.
+#     be BUNDLED IN A ZIP alongside the code. The release packaging workflow
+#     now validates that bundle, and this script checks the installed files
+#     and applies restrictive permissions.
 #   * server-setup.sh registered a CI runner for a workflow that did not
 #     exist. It does now (.github/workflows/deploy.yml), and the runner step
 #     here is opt-in via --with-runner.
@@ -154,7 +153,7 @@ if [ "$REAL_UID" != "1000" ]; then
     fi
 fi
 
-step "Checking for the secret files (this script never transports them)"
+step "Checking for the installed secret files"
 MISSING=0
 for f in .env encryption.key service-account-key.json; do
     target="$DEPLOY_DIR/$f"

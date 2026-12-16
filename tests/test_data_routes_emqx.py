@@ -35,7 +35,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from models import db, Device
 from routes.data_routes import data_bp
-import utils.scheduler_firestore as scheduler_mod
+import importlib
+scheduler_mod = importlib.import_module("utils.scheduler")
 
 
 @pytest.fixture

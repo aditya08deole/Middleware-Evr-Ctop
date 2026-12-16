@@ -7,6 +7,10 @@ scripts.
 
 Target: **Ubuntu 22.04 or 24.04**.
 
+For complete command-by-command setup, use [DEPLOYMENT_LINUX.md](DEPLOYMENT_LINUX.md).
+For Windows local development and preview links, use
+[DEPLOYMENT_WINDOWS.md](DEPLOYMENT_WINDOWS.md).
+
 ---
 
 ## 1. First-time server setup
@@ -149,6 +153,30 @@ Local development, with live code mounting and debug logging:
 make dev
 ```
 
+### Local dashboard link
+
+Start a managed local preview from the repository root. The script creates
+`.venv` when needed, installs the pinned application dependencies, waits for
+the health endpoint, and prints the local dashboard address:
+
+```bash
+make preview
+```
+
+On Windows PowerShell, use `./scripts/preview.ps1`. To create a temporary
+public link for a remote browser, use `make preview-tunnel` on Linux or
+`./scripts/preview.ps1 -Tunnel` on Windows. The launcher downloads
+Cloudflare Tunnel into the ignored `.tools/` directory when needed, waits for
+the generated `trycloudflare.com` address, and prints it. Press Ctrl+C to
+stop both processes. The public address expires when the tunnel process ends.
+It grants network access to the preview, so use it only when the dashboard's
+normal sign-in is enabled and keep the link private. A custom, persistent
+production domain requires a configured Cloudflare account and named tunnel.
+
+The PowerShell launcher and Bash launcher use the committed
+`scripts/local_preview.py` entry point. They do not depend on the older
+ignored `.venv/local_preview.py` helper.
+
 This loads `docker-compose.dev.yml` **explicitly**. The file is deliberately
 not called `docker-compose.override.yml`, because Compose loads an override
 file automatically and silently — a developer overlay left on a server would
@@ -229,7 +257,7 @@ Full list in `.env.example`. The ones that matter most:
 | `SCHEDULER_INTERVAL_SECONDS` | Default 15 |
 | `EMQX_CLIENT_ID_PREFIX` | Leave unset in production. Set it for any second instance |
 | `APP_UID` / `APP_GID` | Must match the owner of `instance/`. Default 1000 |
-| `GUNICORN_WORKERS` | Defaults to `CPUs × 2 + 1`, capped at 8 |
+| `GUNICORN_WORKERS` | The entrypoint forces one worker because the scheduler, device mirror, and MQTT clients are process-local. |
 
 ---
 
