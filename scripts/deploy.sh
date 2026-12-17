@@ -25,6 +25,7 @@
 #
 # Environment:
 #   HEALTH_TIMEOUT   seconds to wait for health (default 150)
+#   TELEMETRY_READY_TIMEOUT  seconds to wait for verified device status (default 180)
 #   KEEP_IMAGES      tagged images to retain (default 5)
 
 set -euo pipefail
@@ -79,6 +80,10 @@ wait_for_dashboard() {
         sleep 3
     done
     return 0
+}
+
+wait_for_telemetry() {
+    python3 scripts/check_telemetry_readiness.py
 }
 
 # ---------------------------------------------------------------------------
@@ -152,11 +157,11 @@ IMAGE_TAG="$NEW_TAG" docker compose up -d --remove-orphans
 ok "containers started"
 
 # ---------------------------------------------------------------------------
-step "7/8  Waiting up to ${HEALTH_TIMEOUT}s for ${HEALTH_URL}"
-if wait_for_health "$HEALTH_TIMEOUT" && wait_for_dashboard 30; then
-    ok "health endpoint and dashboard route are responding"
+step "7/8  Waiting for application, dashboard, and verified telemetry"
+if wait_for_health "$HEALTH_TIMEOUT" && wait_for_dashboard 30 && wait_for_telemetry; then
+    ok "health endpoint, dashboard, and telemetry readiness checks passed"
 else
-    err "DEPLOY FAILED: ${IMAGE_NAME}:${NEW_TAG} did not become healthy within ${HEALTH_TIMEOUT}s."
+    err "DEPLOY FAILED: ${IMAGE_NAME}:${NEW_TAG} did not pass application and telemetry readiness checks."
     echo "--- last 60 log lines ---" >&2
     IMAGE_TAG="$NEW_TAG" docker compose logs --tail=60 middleware >&2 || true
     echo "-------------------------" >&2

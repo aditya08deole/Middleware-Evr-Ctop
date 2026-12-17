@@ -103,6 +103,8 @@ cp "$SYNC_TOOL" "$SNAPSHOT/scripts/sync_deployment_tree.py"
 # source tree that predates these rollback safeguards.
 cp "$SOURCE_DIR/scripts/preflight.sh" "$SNAPSHOT/scripts/preflight.sh"
 cp "$SOURCE_DIR/scripts/deploy.sh" "$SNAPSHOT/scripts/deploy.sh"
+cp "$SOURCE_DIR/scripts/check_telemetry_readiness.py" \
+    "$SNAPSHOT/scripts/check_telemetry_readiness.py"
 
 restore_previous_release() {
     local reason="$1"

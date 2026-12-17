@@ -97,7 +97,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Validate Linux operations scripts
-        run: bash -n scripts/preview.sh scripts/deploy.sh scripts/bootstrap-ubuntu.sh scripts/preflight.sh scripts/rollback.sh scripts/deploy-zip.sh
+        run: bash -n scripts/preview.sh scripts/deploy.sh scripts/deploy-release.sh scripts/bootstrap-ubuntu.sh scripts/preflight.sh scripts/rollback.sh scripts/deploy-zip.sh
+
+      - name: Validate deployment telemetry gate syntax
+        run: python -m py_compile scripts/check_telemetry_readiness.py
 
       - name: Set up Python
         uses: actions/setup-python@v5

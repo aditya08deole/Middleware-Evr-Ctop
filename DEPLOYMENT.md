@@ -99,12 +99,12 @@ The sequence:
 2. Snapshot application files while preserving server secrets and persistent data
 3. **Record the currently running image** as the rollback target
 4. Build and start `ctop-middleware:<sha>`
-5. **Wait for `/health` and the dashboard route**
+5. **Wait for `/health`, the dashboard route, and verified device telemetry**
 6. If deployment fails, restore the previous source tree and image, then verify
    the previous release is healthy
 7. Record the failed SHA so scheduled runs do not retry it; a newer commit can
    deploy after CI succeeds
-8. Mark a release current only after health checks pass
+8. Mark a release current only after health and telemetry readiness checks pass
 
 The old `deploy.sh` ended at step 6 and printed `docker compose ps`. A new
 image that started and then crash-looped was reported as a successful

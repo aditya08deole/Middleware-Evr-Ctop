@@ -133,6 +133,7 @@ jobs:
       DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ctop-middleware' }}
       DEPLOY_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
       ALLOW_FAILED_RETRY: ${{ github.event.inputs.retry_failed_sha || 'false' }}
+      TELEMETRY_READY_TIMEOUT: ${{ vars.TELEMETRY_READY_TIMEOUT || '180' }}
     steps:
       - name: Check out the exact verified commit
         uses: actions/checkout@v4

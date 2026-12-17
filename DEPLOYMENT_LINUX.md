@@ -82,7 +82,13 @@ Before deployment, the runner confirms the candidate is still the latest
 `encryption.key`, Firebase credentials, `instance/`, backups, and deployment
 state. A failed source sync, preflight, image build, startup, or health check
 restores the previous source tree and image, then verifies the previous
-health endpoint and dashboard route. The failed SHA is recorded in
+health endpoint and dashboard route. Before a release is marked stable, the
+deploy also waits up to 180 seconds for at least one enabled device to have a
+verified online or offline status. This catches a rollout that leaves every
+device Unknown while still allowing an individual device with bad credentials
+to remain Unknown with its connection reason. If no enabled devices are
+configured, the telemetry gate is skipped. Set `TELEMETRY_READY_TIMEOUT` to
+change the wait period. The failed SHA is recorded in
 `.deploy-state/failed-<sha>` so scheduled runs do not retry it repeatedly. A
 release is marked current only after the deployment checks pass.
 
