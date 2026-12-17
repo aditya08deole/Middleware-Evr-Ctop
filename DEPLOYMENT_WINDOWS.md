@@ -114,12 +114,17 @@ On the trusted machine that holds the production `.env`, original
     .\scripts\package-deploy.ps1
 
 The script validates the required values and service-account JSON, then
-creates a timestamped ZIP and `.sha256` file in `release-bundles\`. The ZIP
-contains the application, `.env`, `encryption.key`, and
-`service-account-key.json`; it is intentionally excluded from Git. Firebase
+creates a timestamped release folder under `release-bundles\` containing one
+deployment ZIP and its checksum. The ZIP contains `install.sh`, the app
+payload, its internal SHA-256 file, release metadata, `.env`, `encryption.key`,
+and `service-account-key.json`; it is intentionally excluded from Git. Firebase
 Admin uses the project embedded in the service-account key, so if the local
 `.env` has a different `FIREBASE_PROJECT_ID`, the packager sets the bundled
-`.env` to the service-account project ID and leaves the original `.env`
-untouched. The service account must have access to the intended Firebase
-project. Transfer the ZIP and checksum sidecar to the intended Ubuntu server.
+`.env` to the service-account project ID, normalizes `USE_FIREBASE=true`, and
+leaves the original `.env` untouched. The service account must have access to
+the intended Firebase project. Extract the deployment ZIP directly into an
+empty `/opt/ctop-middleware` folder on Ubuntu and run `sudo bash install.sh`.
+The installer verifies the payload and creates a Cloudflare Quick Tunnel link.
+That public link is temporary and anyone with it can reach the dashboard;
+retain the app's existing sign-in controls. Keep the release folder private.
 Do not email, commit, or upload the credential bundle to a public location.

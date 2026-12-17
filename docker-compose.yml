@@ -40,7 +40,9 @@ services:
     # maintenance. unless-stopped still survives reboots and daemon restarts.
     restart: unless-stopped
     ports:
-      - "8090:8090"
+      # Bind to loopback; production browser traffic enters through
+      # cloudflared, not directly through the server's public IP.
+      - "127.0.0.1:8090:8090"
     env_file:
       - .env
     volumes:
@@ -94,8 +96,8 @@ services:
         # nginx never serves 502s to whatever is probing it during boot.
         condition: service_healthy
     ports:
-      - "80:80"
-      # - "443:443"  # uncomment once TLS certs are mounted below
+      - "127.0.0.1:80:80"
+      # - "127.0.0.1:443:443"  # enable only with local TLS configuration
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       # - ./nginx/certs:/etc/nginx/certs:ro

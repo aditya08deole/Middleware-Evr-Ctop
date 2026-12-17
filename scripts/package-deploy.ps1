@@ -50,9 +50,13 @@ if ($ServiceAccountProjectId -ne $EnvValues['FIREBASE_PROJECT_ID']) {
 $OutputPath = Join-Path $Root $OutputDirectory
 New-Item -ItemType Directory -Force -Path $OutputPath | Out-Null
 $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$ArchivePath = Join-Path $OutputPath "ctop-middleware-$Timestamp.zip"
+$ReleaseDirectory = Join-Path $OutputPath "ctop-middleware-$Timestamp"
+New-Item -ItemType Directory -Path $ReleaseDirectory | Out-Null
+$ArchivePath = Join-Path $ReleaseDirectory "ctop-middleware-$Timestamp.zip"
 $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("ctop-release-" + [guid]::NewGuid().ToString('N'))
+$BundleStage = Join-Path ([System.IO.Path]::GetTempPath()) ("ctop-bundle-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $Stage | Out-Null
+New-Item -ItemType Directory -Path $BundleStage | Out-Null
 
 try {
     $SafeRoot = $Root.Replace('\', '/')
@@ -79,20 +83,60 @@ try {
 
     $PackagedEnvPath = Join-Path $Stage '.env'
     $PackagedLines = @(Get-Content -LiteralPath $PackagedEnvPath |
-        Where-Object { $_ -notmatch '^\s*(FLASK_ENV|FIREBASE_CREDENTIALS_PATH|FIREBASE_PROJECT_ID)=' })
+        Where-Object { $_ -notmatch '^\s*(FLASK_ENV|FIREBASE_CREDENTIALS_PATH|FIREBASE_PROJECT_ID|USE_FIREBASE)=' })
+    $PackagedLines += 'USE_FIREBASE=true'
     $PackagedLines += 'FLASK_ENV=production'
     $PackagedLines += 'FIREBASE_CREDENTIALS_PATH=/app/service-account-key.json'
     $PackagedLines += "FIREBASE_PROJECT_ID=$ServiceAccountProjectId"
     [System.IO.File]::WriteAllLines($PackagedEnvPath, $PackagedLines, [System.Text.UTF8Encoding]::new($false))
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $PayloadPath = Join-Path $BundleStage 'payload.zip'
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $Stage,
+        $PayloadPath,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'install-bundle.sh') `
+        -Destination (Join-Path $BundleStage 'install.sh')
+    $PayloadSha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $PayloadStream = [System.IO.File]::OpenRead($PayloadPath)
+        try {
+            $PayloadHash = [BitConverter]::ToString(
+                $PayloadSha256.ComputeHash($PayloadStream)
+            ).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $PayloadStream.Dispose()
+        }
+    } finally {
+        $PayloadSha256.Dispose()
+    }
+    [System.IO.File]::WriteAllText(
+        (Join-Path $BundleStage 'payload.zip.sha256'),
+        "$PayloadHash  payload.zip$([Environment]::NewLine)",
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    $ReleaseInfo = @{
+        release_id = "ctop-middleware-$Timestamp"
+        created_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        payload_sha256 = $PayloadHash
+        tunnel_mode = 'cloudflare-quick-tunnel'
+    } | ConvertTo-Json
+    [System.IO.File]::WriteAllText(
+        (Join-Path $BundleStage 'release-info.json'),
+        $ReleaseInfo + [Environment]::NewLine,
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $BundleStage,
         $ArchivePath,
         [System.IO.Compression.CompressionLevel]::Optimal,
         $false
     )
-    $Zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+
+    $Zip = [System.IO.Compression.ZipFile]::OpenRead($PayloadPath)
     try {
         $Names = @($Zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
         foreach ($RequiredEntry in $Secrets) {
@@ -104,6 +148,15 @@ try {
         }
     } finally {
         $Zip.Dispose()
+    }
+    $Bundle = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $BundleNames = @($Bundle.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+        foreach ($RequiredEntry in @('install.sh', 'payload.zip', 'payload.zip.sha256', 'release-info.json')) {
+            if ($BundleNames -notcontains $RequiredEntry) { throw "Release bundle verification failed: missing $RequiredEntry." }
+        }
+    } finally {
+        $Bundle.Dispose()
     }
     $Sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -119,9 +172,11 @@ try {
     $ChecksumText = "$Hash  $(Split-Path -Leaf $ArchivePath)" + [Environment]::NewLine
     [System.IO.File]::WriteAllText("$ArchivePath.sha256", $ChecksumText,
         [System.Text.UTF8Encoding]::new($false))
-    Write-Host "Deployment archive created: $ArchivePath"
-    Write-Host "SHA-256 file created:       $ArchivePath.sha256"
+    Write-Host "Single-folder deployment bundle created: $ArchivePath"
+    Write-Host "Outer bundle checksum:                 $ArchivePath.sha256"
+    Write-Host 'After extracting this ZIP to /opt/ctop-middleware, run: sudo bash install.sh'
     Write-Host 'This archive contains live credentials. Keep it out of Git and transfer it only to the intended server.'
 } finally {
     if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
+    if (Test-Path -LiteralPath $BundleStage) { Remove-Item -LiteralPath $BundleStage -Recurse -Force }
 }

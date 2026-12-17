@@ -1,8 +1,8 @@
 name: Deploy
 
-# PREREQUISITES: install a validated deployment ZIP on the server, configure
-# the self-hosted runner labelled evara-middleware, and set DEPLOY_DIR if the
-# default /opt/ctop-middleware is not used. See DEPLOYMENT_LINUX.md.
+# PREREQUISITES: install a validated deployment ZIP on both servers, configure
+# self-hosted runners labelled evara-middleware and evara-middleware-2, and set
+# DEPLOY_DIR if the default /opt/ctop-middleware is not used. See DEPLOYMENT_LINUX.md.
 #
 # Why a separate directory instead of the runner's workspace: the runner
 # checks out into a fresh _work directory on every run, which does not and
@@ -124,10 +124,22 @@ jobs:
           tags: ctop-middleware:verify
 
   deploy:
-    name: Deploy to production
+    name: Deploy to ${{ matrix.target }}
     needs: verify
     if: needs.verify.result == 'success' && needs.verify.outputs.release_ready == 'true'
-    runs-on: [self-hosted, evara-middleware]
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - target: server-1
+            runner_label: evara-middleware
+          - target: server-2
+            runner_label: evara-middleware-2
+    runs-on: [self-hosted, "${{ matrix.runner_label }}"]
+    concurrency:
+      group: deploy-${{ matrix.target }}
+      cancel-in-progress: false
     environment: production
     env:
       DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ctop-middleware' }}
@@ -211,8 +223,14 @@ jobs:
           if [ -d "$DEPLOY_DIR" ]; then
             cd "$DEPLOY_DIR"
             docker compose ps || true
+            echo "Deployment target: ${{ matrix.target }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "Server: $(hostnamectl --static 2>/dev/null || hostname)" >> "$GITHUB_STEP_SUMMARY"
             if [ -s .deploy-state/current-tag ]; then
               echo "Current stable tag: $(cat .deploy-state/current-tag)"
+              echo "Current stable tag: $(cat .deploy-state/current-tag)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [ -s public-url ]; then
+              echo "Dashboard link: $(cat public-url)" >> "$GITHUB_STEP_SUMMARY"
             fi
             if [ -s ".deploy-state/failed-$DEPLOY_TAG" ]; then
               echo "Failed candidate: $DEPLOY_TAG" >> "$GITHUB_STEP_SUMMARY"
@@ -234,3 +252,56 @@ jobs:
             fi
           fi
           docker compose logs --tail=120 middleware || true
+
+  fleet-recovery:
+    name: Restore fleet consistency on ${{ matrix.target }}
+    needs: deploy
+    if: always() && needs.deploy.result == 'failure'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - target: server-1
+            runner_label: evara-middleware
+          - target: server-2
+            runner_label: evara-middleware-2
+    runs-on: [self-hosted, "${{ matrix.runner_label }}"]
+    concurrency:
+      group: deploy-${{ matrix.target }}
+      cancel-in-progress: false
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/ctop-middleware' }}
+      DEPLOY_TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - name: Roll a successfully updated server back to its previous stable release
+        run: |
+          set -euo pipefail
+          if [ ! -d "$DEPLOY_DIR/.deploy-state" ]; then
+            echo "No deployment state on this target; nothing to roll back."
+            exit 0
+          fi
+          current="$(cat "$DEPLOY_DIR/.deploy-state/current-tag" 2>/dev/null || true)"
+          previous="$(cat "$DEPLOY_DIR/.deploy-state/previous-tag" 2>/dev/null || true)"
+          if [ "$current" != "$DEPLOY_TAG" ]; then
+            echo "Target is already on $current; no fleet rollback needed."
+            exit 0
+          fi
+          if [ -n "$previous" ] && docker image inspect "ctop-middleware:$previous" >/dev/null 2>&1; then
+            if ! bash "$DEPLOY_DIR/scripts/rollback.sh" --to "$previous"; then
+              mkdir -p "$DEPLOY_DIR/.deploy-state"
+              printf 'failed_sha=%s\nreason=fleet rollback failed on ${{ matrix.target }}\n' \
+                "$DEPLOY_TAG" > "$DEPLOY_DIR/.deploy-state/needs-manual-recovery"
+              chmod 600 "$DEPLOY_DIR/.deploy-state/needs-manual-recovery"
+              exit 1
+            fi
+            echo "Fleet recovery restored $previous on ${{ matrix.target }}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            sudo systemctl stop ctop-cloudflare-tunnel.service ctop-middleware.service || true
+            (cd "$DEPLOY_DIR" && docker compose down --remove-orphans) || true
+            mkdir -p "$DEPLOY_DIR/.deploy-state"
+            printf 'failed_sha=%s\nreason=fleet deployment failed before a previous stable release existed\n' \
+              "$DEPLOY_TAG" > "$DEPLOY_DIR/.deploy-state/needs-manual-recovery"
+            chmod 600 "$DEPLOY_DIR/.deploy-state/needs-manual-recovery"
+            echo "No previous image exists on ${{ matrix.target }}; stopped the candidate and marked manual recovery." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -17,6 +17,13 @@
 encryption.key
 service-account-key.json
 static/js/firebase-config.js
+*.zip
+*.zip.sha256
+install.sh
+release-info.json
+public-url
+public-url.tmp
+.deploy-state/
 
 # --- Local state that must come from the host volume, not the image ---
 instance/

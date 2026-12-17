@@ -20,6 +20,7 @@ PRESERVED_ROOTS = {
     ".tools",
     ".pytest_cache",
     "release-bundles",
+    "public-url",
 }
 
 

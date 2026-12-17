@@ -26,6 +26,7 @@
 #   --deploy-dir PATH   Where the deployment lives (default /opt/ctop-middleware)
 #   --with-runner       Also install a GitHub Actions self-hosted runner.
 #                       Requires RUNNER_TOKEN and REPO_URL in the environment.
+#   --runner-label NAME Label assigned to the self-hosted runner.
 #   --skip-firewall     Do not configure ufw (use if you manage it elsewhere)
 #   --skip-start        Set everything up but do not start the stack
 #   -h | --help         Show this help
@@ -37,13 +38,14 @@ WITH_RUNNER=0
 SKIP_FIREWALL=0
 SKIP_START=0
 RUNNER_VERSION="2.319.1"
-RUNNER_LABEL="evara-middleware"
+RUNNER_LABEL="${RUNNER_LABEL:-evara-middleware}"
 SSH_PORT="${SSH_PORT:-22}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --deploy-dir) DEPLOY_DIR="$2"; shift 2 ;;
         --with-runner) WITH_RUNNER=1; shift ;;
+        --runner-label) RUNNER_LABEL="$2"; shift 2 ;;
         --skip-firewall) SKIP_FIREWALL=1; shift ;;
         --skip-start) SKIP_START=1; shift ;;
         -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -91,6 +93,22 @@ apt-get install -y -qq \
     ca-certificates curl gnupg git make jq sqlite3 python3 util-linux logrotate \
     unattended-upgrades apt-listchanges >/dev/null
 ok "base packages present (including jq, sqlite3, and Python 3)"
+
+step "Installing Cloudflare Tunnel"
+if command -v cloudflared >/dev/null 2>&1; then
+    ok "cloudflared is already installed"
+else
+    install -d -m 0755 /usr/share/keyrings
+    curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
+        -o /usr/share/keyrings/cloudflare-main.gpg
+    chmod 0644 /usr/share/keyrings/cloudflare-main.gpg
+    printf '%s\n' \
+        'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
+        > /etc/apt/sources.list.d/cloudflared.list
+    apt-get update -qq
+    apt-get install -y -qq cloudflared >/dev/null
+    ok "installed cloudflared from Cloudflare's signed apt repository"
+fi
 
 step "Installing Docker from Docker's official apt repository"
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
@@ -230,7 +248,8 @@ ok "security updates will install automatically (no automatic reboots)"
 
 step "Installing systemd units"
 install -d /etc/systemd/system
-for unit in ctop-middleware.service ctop-backup.service ctop-backup.timer \
+for unit in ctop-middleware.service ctop-cloudflare-tunnel.service \
+            ctop-backup.service ctop-backup.timer \
             ctop-watchdog.service ctop-watchdog.timer; do
     src="$DEPLOY_DIR/systemd/$unit"
     if [ ! -f "$src" ]; then
@@ -308,6 +327,18 @@ if [ "$SKIP_START" -eq 0 ]; then
         sleep 5
     done
     curl -fsS http://localhost:8090/health >/dev/null 2>&1 && ok "application is healthy"
+    if curl -fsS http://localhost:8090/health >/dev/null 2>&1; then
+        systemctl enable --now ctop-cloudflare-tunnel.service
+        tunnel_deadline=$(( $(date +%s) + 90 ))
+        until [ -s "$DEPLOY_DIR/public-url" ]; do
+            if [ "$(date +%s)" -ge "$tunnel_deadline" ]; then
+                die "Cloudflare Quick Tunnel did not produce a public URL; inspect journalctl -u ctop-cloudflare-tunnel"
+            fi
+            sleep 2
+        done
+        ok "Cloudflare Quick Tunnel is running"
+        info "Dashboard link: $(cat "$DEPLOY_DIR/public-url")"
+    fi
 else
     info "Not starting the stack (--skip-start, or secrets were missing)"
 fi
@@ -319,6 +350,7 @@ cat <<EOF
   Service              : systemctl status ctop-middleware
   Logs                 : cd $DEPLOY_DIR && make logs
   Health               : curl -fsS http://localhost:8090/health
+  Public dashboard     : cat $DEPLOY_DIR/public-url
   Deploy a change      : cd $DEPLOY_DIR && make deploy
   Roll back            : cd $DEPLOY_DIR && make rollback
 

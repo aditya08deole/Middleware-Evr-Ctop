@@ -1,39 +1,49 @@
 # Linux Deployment Guide
 
-This runbook covers the supported production deployment on Ubuntu 22.04 or
-24.04, automatic deployment from GitHub, temporary preview links, and recovery.
+This runbook covers one-command installation on Ubuntu 22.04 or 24.04,
+Cloudflare Quick Tunnel access, two-server deployment, and recovery.
 
-Production uses Docker Compose, systemd, and a GitHub Actions self-hosted
-runner. The initial release ZIP includes the application and the required
-production secret files. Treat that ZIP as a credential bundle. Use the
-preview tunnel for development only. For production access, configure DNS
-and HTTPS on the nginx reverse proxy.
+The release ZIP is a private credential bundle. It contains the installer,
+application payload, and payload checksum in one file. The installer deploys
+the app under `/opt/ctop-middleware`, installs Docker and Cloudflare Tunnel,
+starts the services, and prints a temporary public link. Keep the bundle
+private and transfer it only to the intended server.
 
 ## 1. Prepare the Ubuntu server
 
-Connect to an Ubuntu 22.04 or 24.04 server using a user with sudo access.
-Transfer the release ZIP and its SHA-256 sidecar from the trusted Windows
-machine. No individual secret files need to be copied to the server.
+Connect to an Ubuntu 22.04 or 24.04 server using a normal user with sudo
+access. The package is created in one release folder on Windows.
 
-    sudo apt-get update
-    sudo apt-get update
-    sudo apt-get install -y ca-certificates curl unzip python3
+From Windows PowerShell, transfer the release ZIP and its checksum together:
 
-Verify the archive before extracting. Replace the filenames below with the
-names produced by the Windows packaging command.
+    scp "C:\path\release-bundles\ctop-middleware-YYYYMMDD-HHMMSS\ctop-middleware-YYYYMMDD-HHMMSS.zip" "C:\path\release-bundles\ctop-middleware-YYYYMMDD-HHMMSS\ctop-middleware-YYYYMMDD-HHMMSS.zip.sha256" USER@SERVER:/tmp/
 
-    sha256sum -c ctop-middleware-YYYYMMDD-HHMMSS.zip.sha256
-    mkdir -p /tmp/ctop-release
-    python3 -m zipfile -e ctop-middleware-YYYYMMDD-HHMMSS.zip /tmp/ctop-release
-    cd /tmp/ctop-release
-    bash scripts/deploy-zip.sh
+On Ubuntu, extract the bundle into the permanent application folder. It must
+be empty for a first installation:
 
-The installer validates required files, applies restrictive secret-file
-permissions, bootstraps Docker and systemd, runs preflight, deploys the
-container, and waits for the health endpoint. It installs to
-/opt/ctop-middleware by default. To use another location, set DEPLOY_DIR
-before running the installer. Do not extract the ZIP into the deployment
-directory itself.
+    sudo install -d -o "$USER" -g "$(id -gn)" /opt/ctop-middleware
+    python3 -m zipfile -e /tmp/ctop-middleware-YYYYMMDD-HHMMSS.zip /opt/ctop-middleware
+
+Then run the single install command from that folder:
+
+    cd /opt/ctop-middleware && sudo bash install.sh
+
+It verifies the payload checksum, detects the server and OS, installs Docker
+and cloudflared, applies secret permissions, starts the app and tunnel, waits
+for health and a Quick Tunnel link, then prints the link. It saves the current
+link in `/opt/ctop-middleware/public-url`. The server's IP is reported when
+available; Cloudflare Tunnel uses an outbound connection, so a public IP is
+not required.
+
+The installer refuses to replace an existing deployment. Use the GitHub
+deployment workflow for updates so server secrets and persistent data remain.
+The generated Quick Tunnel URL is temporary and can change after a restart;
+Cloudflare lists Quick Tunnels as a development/testing option without an
+uptime guarantee. Anyone who obtains the link can reach the dashboard, subject
+to the app's own sign-in controls. See the
+[Quick Tunnel documentation](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
+Each server gets its own temporary URL; Quick Tunnel does not create one
+shared hostname or failover link for both servers.
 
 The Windows packager includes `.env`, `encryption.key`, and
 `service-account-key.json`. If the local `.env` project ID differs, it writes
@@ -42,21 +52,23 @@ original file. Firebase access still requires that service account to have
 permission to the intended project. Keep the original encryption key backed
 up because replacing it prevents decryption of stored credentials.
 
-    sudo systemctl status ctop-middleware --no-pager
-    docker compose ps
-    curl --fail --show-error http://127.0.0.1:8090/health
+    sudo systemctl status ctop-middleware ctop-cloudflare-tunnel --no-pager
+    cd /opt/ctop-middleware && docker compose ps
+    cat /opt/ctop-middleware/public-url
 
 ## 4. Configure automatic deployment from GitHub
 
-In the GitHub repository, open Settings, Actions, Runners, then New
-self-hosted runner. Generate a registration token. It expires, so run the
-following command promptly on Ubuntu.
+The deployment workflow uses two separate self-hosted runner labels so one
+verified commit can deploy to two servers in parallel. Register one runner on
+each server in GitHub Settings → Actions → Runners. Use `evara-middleware` on
+the first server and `evara-middleware-2` on the second. Each registration
+token expires; create and use it during runner setup.
 
     cd /opt/ctop-middleware
-    sudo env RUNNER_TOKEN='TOKEN' REPO_URL='REPOSITORY_URL' bash scripts/bootstrap-ubuntu.sh --deploy-dir /opt/ctop-middleware --with-runner --skip-start
+    sudo env RUNNER_TOKEN='TOKEN' REPO_URL='REPOSITORY_URL' RUNNER_LABEL='evara-middleware' bash scripts/bootstrap-ubuntu.sh --deploy-dir /opt/ctop-middleware --with-runner --skip-start
 
-Replace TOKEN and REPOSITORY_URL with the generated runner token and
-repository clone URL. Never commit the runner token.
+On server 2, use `RUNNER_LABEL='evara-middleware-2'`. Replace the token and
+repository URL with your values. Never commit the runner token.
 
 In GitHub, set the Actions repository variable DEPLOY_DIR to
 /opt/ctop-middleware. Configure the production environment protection rules
@@ -71,8 +83,8 @@ Push a reviewed change to main.
     git push origin main
 
 The deployment workflow waits for the complete CI workflow to succeed, checks
-out that exact commit on the self-hosted runner, and deploys it through a
-source-and-image rollback gate. A GitHub scheduled workflow checks `main`
+out that exact commit on both servers, and deploys it through a source-and-image
+rollback gate. A GitHub scheduled workflow checks `main`
 every 15 minutes and consults CI for that exact SHA, so it can reconcile a
 missed event without bypassing failed checks. It skips an already-deployed
 SHA and refuses to redeploy a SHA that previously failed and rolled back.

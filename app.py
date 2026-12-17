@@ -132,12 +132,9 @@ def create_app(config_name="default"):
     # no reloader-related dedup guard is needed here.
     #
     # NOTE: in production this module is imported once per Gunicorn worker.
-    # Each worker calls init_scheduler() independently; both the Firestore
-    # scheduler (utils/scheduler_firestore.py) and the SQLite/legacy one
-    # (utils/scheduler.py) guard against this with a non-blocking fcntl
-    # lock, so only the first worker to start actually runs the
-    # scheduler/EMQX clients — the rest skip it (see
-    # _acquire_scheduler_ownership() in either module).
+    # A non-blocking local fcntl lock elects one process per host. Firestore
+    # production mode also uses a shared lease to elect one telemetry worker
+    # across servers; standby servers continue serving HTTP without MQTT work.
     init_scheduler(app)
 
     # A preview can observe telemetry without starting another CTOP pipeline.
@@ -191,10 +188,18 @@ def create_app(config_name="default"):
 
     @app.route("/health")
     def health():
-        """Report the scheduler state of this process."""
+        """Report HTTP readiness and whether this host owns telemetry work."""
         from utils import scheduler
 
         running = scheduler.running
+        scheduler_state = "running" if running else "stopped"
+        if running and os.environ.get("USE_FIREBASE", "false").lower() == "true":
+            try:
+                from utils.scheduler_firestore import telemetry_worker_active
+
+                scheduler_state = "running" if telemetry_worker_active() else "standby"
+            except Exception:
+                scheduler_state = "standby"
         preview = os.environ.get("PREVIEW_TELEMETRY_MONITOR", "").lower() == "true"
         ready = running or preview
         return (
@@ -203,7 +208,7 @@ def create_app(config_name="default"):
                     "status": "healthy" if ready else "degraded",
                     "environment": os.environ.get("FLASK_ENV", "development"),
                     "scheduler": (
-                        "running"
+                        scheduler_state
                         if running
                         else ("disabled-preview" if preview else "stopped")
                     ),

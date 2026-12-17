@@ -1,11 +1,13 @@
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from datetime import datetime, timezone
+import atexit
 import logging
 import os
 import re
 import threading
 from firebase.firestore_service import FirestoreService
+from utils.firestore_worker_lease import FirestoreWorkerLease
 from services import ThingSpeakService, PreprocessService, CTOPService, EMQXService
 from utils.reading_history import reading_history_store
 from utils.local_device_store import local_device_store
@@ -682,6 +684,7 @@ def sync_mirror_job():
 
 
 _scheduler_lock_file = None  # kept referenced so the OS-level lock isn't released by GC
+_worker_lease = None
 
 
 def _acquire_scheduler_ownership():
@@ -745,30 +748,63 @@ def init_scheduler(app):
         replace_existing=True,
     )
 
-    # Start the scheduler
+    # Start paused: the Firestore lease elects one telemetry worker across
+    # separate servers. Other hosts keep serving HTTP but do not subscribe to
+    # MQTT or run the scheduled delivery jobs.
     try:
-        scheduler.start()
-        logger.info(
-            f"Firestore Scheduler initialized with {interval_seconds} second interval"
+        scheduler.start(paused=True)
+
+        def activate_worker():
+            scheduler.resume()
+            logger.info("This host acquired the shared telemetry worker lease")
+            try:
+                from utils.device_cache import device_cache
+
+                devices = device_cache.get_devices()
+                if devices:
+                    emqx_service.subscribe_all_devices(devices)
+            except Exception as e:
+                logger.warning(
+                    "Failed to subscribe EMQX devices after lease acquisition: %s", e
+                )
+
+        def deactivate_worker():
+            if scheduler.running:
+                scheduler.pause()
+            emqx_service.shutdown()
+            logger.warning(
+                "This host is in telemetry standby; another host owns the shared lease"
+            )
+
+        global _worker_lease
+        _worker_lease = FirestoreWorkerLease(
+            firestore_service.db,
+            activate_worker,
+            deactivate_worker,
+            lease_seconds=int(os.environ.get("SCHEDULER_LEASE_SECONDS", "60")),
+            poll_seconds=int(os.environ.get("SCHEDULER_LEASE_POLL_SECONDS", "15")),
         )
-
-        # Subscribe to all EMQX devices at startup
-        try:
-            from utils.device_cache import device_cache
-
-            devices = device_cache.get_devices()
-            if devices:
-                emqx_service.subscribe_all_devices(devices)
-        except Exception as e:
-            logger.warning(f"Failed to subscribe EMQX devices at startup: {e}")
+        _worker_lease.start()
+        atexit.register(_worker_lease.stop)
+        logger.info(
+            "Firestore Scheduler initialized in standby-aware mode with %s second interval",
+            interval_seconds,
+        )
 
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as e:
+        if scheduler.running:
+            scheduler.pause()
         if "Scheduler is already running" in str(e):
             logger.info("Scheduler is already running, skipping start.")
         else:
             logger.error(f"Failed to start scheduler: {str(e)}")
+
+
+def telemetry_worker_active():
+    """Return whether this host currently owns the shared telemetry lease."""
+    return bool(_worker_lease and _worker_lease.active)
 
 
 def reschedule_job(seconds):
