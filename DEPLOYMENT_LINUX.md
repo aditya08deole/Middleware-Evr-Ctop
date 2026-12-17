@@ -82,6 +82,13 @@ Push a reviewed change to main.
     git commit -m "Describe the change"
     git push origin main
 
+Keep both self-hosted runners online for each rollout. GitHub schedules each
+matrix job only on a runner with its matching label. If one runner is offline,
+that target remains queued and GitHub cannot run rollback commands on an
+unreachable host. The other target may already have started; the workflow
+coordinates rollback when a deployment failure is reported. Restore the
+runner connection and rerun or wait for the next scheduled reconciliation.
+
 The deployment workflow waits for the complete CI workflow to succeed, checks
 out that exact commit on both servers, and deploys it through a source-and-image
 rollback gate. A GitHub scheduled workflow checks `main`

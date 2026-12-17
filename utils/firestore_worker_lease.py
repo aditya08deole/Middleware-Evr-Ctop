@@ -27,11 +27,16 @@ class FirestoreWorkerLease:
         self._on_active = on_active
         self._on_standby = on_standby
         self._lease_seconds = max(30, int(lease_seconds))
-        self._poll_seconds = max(5, int(poll_seconds))
+        self._poll_seconds = min(
+            max(5, int(poll_seconds)), max(5, self._lease_seconds // 3)
+        )
         self._owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
         self._reference = db.collection("runtime_locks").document("telemetry_worker")
         self._stop = threading.Event()
         self._active = False
+        self._applied_active = False
+        self._state_lock = threading.Lock()
+        self._transition_lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run,
             name="firestore-worker-lease",
@@ -40,7 +45,8 @@ class FirestoreWorkerLease:
 
     @property
     def active(self):
-        return self._active
+        with self._state_lock:
+            return self._active
 
     def start(self):
         self._thread.start()
@@ -48,18 +54,42 @@ class FirestoreWorkerLease:
     def stop(self):
         self._stop.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=2)
+            self._thread.join(timeout=max(5, self._poll_seconds))
         self._set_active(False)
-        self._release()
+        if self._thread.is_alive():
+            # Do not release a lease while a delayed heartbeat may still be
+            # running. The lease expires naturally, avoiding two active owners.
+            logger.warning(
+                "Lease thread did not stop promptly; leaving lease to expire"
+            )
+        else:
+            self._release()
 
     def _set_active(self, active):
-        if self._active == active:
-            return
-        self._active = active
-        try:
-            (self._on_active if active else self._on_standby)()
-        except Exception:
-            logger.exception("Could not apply telemetry worker role change")
+        with self._transition_lock:
+            with self._state_lock:
+                if active and self._active and self._applied_active:
+                    return True
+                if not active:
+                    # Lose the local processing fence before doing shutdown
+                    # work. If shutdown raises, queued tasks still fail closed.
+                    self._active = False
+                if self._applied_active == active:
+                    return True
+            try:
+                (self._on_active if active else self._on_standby)()
+            except Exception:
+                logger.exception("Could not apply telemetry worker role change")
+                with self._state_lock:
+                    # The callback may have partly changed the service state.
+                    # Force the next heartbeat to reapply its desired role.
+                    self._applied_active = None
+                return False
+            with self._state_lock:
+                self._applied_active = active
+                if active:
+                    self._active = True
+            return True
 
     def _claim_or_renew(self):
         now = datetime.now(timezone.utc)

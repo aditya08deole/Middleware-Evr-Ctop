@@ -574,6 +574,15 @@ def process_device_safe(device_id, device_data):
     Whatever run is already in-flight will pick up any newly buffered data,
     so a skipped call here is never lost work.
     """
+    # The Firestore lease is the fleet-wide fence. An MQTT callback or a
+    # queued executor task can outlive scheduler.pause(), so re-check ownership
+    # immediately before starting any new per-device work.
+    if _worker_lease is not None and not _worker_lease.active:
+        logger.debug(
+            "Skipping device work because this host does not own the fleet lease"
+        )
+        return
+
     lock = _get_device_lock(device_id)
     if not lock.acquire(blocking=False):
         logger.debug(
@@ -600,6 +609,11 @@ def process_device_safe(device_id, device_data):
 
 def scheduled_job():
     """The main job function that runs on schedule (Firestore version)"""
+    if _worker_lease is not None and not _worker_lease.active:
+        logger.debug(
+            "Skipping scheduled cycle because this host does not own the fleet lease"
+        )
+        return
     try:
         # Use DeviceCache to get active devices (minimizes Firestore reads)
         from utils.device_cache import device_cache

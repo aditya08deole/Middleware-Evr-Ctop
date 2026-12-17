@@ -172,7 +172,9 @@ jobs:
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "::error::Previous rollback needs manual recovery; automatic deployments are paused."
             echo "Restore the saved source and the last healthy image, verify health, then clear .deploy-state/needs-manual-recovery." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            # Fail this matrix job so fleet-recovery also rolls back any peer
+            # that might otherwise advance while this host is held for repair.
+            exit 1
           fi
           current="$(cat "$DEPLOY_DIR/.deploy-state/current-tag" 2>/dev/null || true)"
           if [ "$current" = "$DEPLOY_TAG" ]; then
@@ -281,6 +283,16 @@ jobs:
             echo "No deployment state on this target; nothing to roll back."
             exit 0
           fi
+          # A fleet release is only stable when both targets are healthy. Block
+          # scheduled reconciliation from retrying this SHA on either host.
+          marker="$DEPLOY_DIR/.deploy-state/failed-$DEPLOY_TAG"
+          if [ ! -e "$marker" ]; then
+            temp_marker="${marker}.tmp.$$"
+            printf 'failed_at=%s\nreason=another fleet target failed this release\n' \
+              "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$temp_marker"
+            chmod 600 "$temp_marker"
+            mv -f "$temp_marker" "$marker"
+          fi
           current="$(cat "$DEPLOY_DIR/.deploy-state/current-tag" 2>/dev/null || true)"
           previous="$(cat "$DEPLOY_DIR/.deploy-state/previous-tag" 2>/dev/null || true)"
           if [ "$current" != "$DEPLOY_TAG" ]; then
@@ -297,7 +309,7 @@ jobs:
             fi
             echo "Fleet recovery restored $previous on ${{ matrix.target }}." >> "$GITHUB_STEP_SUMMARY"
           else
-            sudo systemctl stop ctop-cloudflare-tunnel.service ctop-middleware.service || true
+            sudo -n systemctl stop ctop-cloudflare-tunnel.service ctop-middleware.service || true
             (cd "$DEPLOY_DIR" && docker compose down --remove-orphans) || true
             mkdir -p "$DEPLOY_DIR/.deploy-state"
             printf 'failed_sha=%s\nreason=fleet deployment failed before a previous stable release existed\n' \
