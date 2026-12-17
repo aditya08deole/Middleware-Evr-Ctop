@@ -35,10 +35,12 @@ container, and waits for the health endpoint. It installs to
 before running the installer. Do not extract the ZIP into the deployment
 directory itself.
 
-The packaging step refuses to create the ZIP if the Firebase project ID in
-.env differs from the service-account JSON. Resolve that mismatch on the
-trusted Windows machine before packaging. Keep the original encryption key
-backed up because replacing it prevents decryption of stored credentials.
+The Windows packager includes `.env`, `encryption.key`, and
+`service-account-key.json`. If the local `.env` project ID differs, it writes
+the service-account project ID into the bundled `.env` without changing the
+original file. Firebase access still requires that service account to have
+permission to the intended project. Keep the original encryption key backed
+up because replacing it prevents decryption of stored credentials.
 
     sudo systemctl status ctop-middleware --no-pager
     docker compose ps

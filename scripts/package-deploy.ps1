@@ -39,9 +39,12 @@ $ServiceAccount = Get-Content -LiteralPath (Join-Path $Root 'service-account-key
 foreach ($Field in @('type', 'project_id', 'private_key', 'client_email')) {
     if (-not $ServiceAccount.$Field) { throw "service-account-key.json is missing $Field." }
 }
-if ($ServiceAccount.type -ne 'service_account' -or
-    $ServiceAccount.project_id -ne $EnvValues['FIREBASE_PROJECT_ID']) {
-    throw 'Firebase service account type or project_id does not match .env.'
+if ($ServiceAccount.type -ne 'service_account') {
+    throw 'service-account-key.json must contain a service account credential.'
+}
+$ServiceAccountProjectId = [string]$ServiceAccount.project_id
+if ($ServiceAccountProjectId -ne $EnvValues['FIREBASE_PROJECT_ID']) {
+    Write-Warning 'FIREBASE_PROJECT_ID differs from the service-account project. The bundle will use the service-account project ID; the source .env will not be changed.'
 }
 
 $OutputPath = Join-Path $Root $OutputDirectory
@@ -52,7 +55,8 @@ $Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("ctop-release-" + [guid]::
 New-Item -ItemType Directory -Path $Stage | Out-Null
 
 try {
-    $GitFiles = @(& git -C $Root ls-files -co --exclude-standard)
+    $SafeRoot = $Root.Replace('\', '/')
+    $GitFiles = @(& git -c "safe.directory=$SafeRoot" -C $Root ls-files -co --exclude-standard)
     if ($LASTEXITCODE -ne 0 -or $GitFiles.Count -eq 0) {
         throw 'Could not enumerate repository files for the deployment archive.'
     }
@@ -75,9 +79,10 @@ try {
 
     $PackagedEnvPath = Join-Path $Stage '.env'
     $PackagedLines = @(Get-Content -LiteralPath $PackagedEnvPath |
-        Where-Object { $_ -notmatch '^\s*(FLASK_ENV|FIREBASE_CREDENTIALS_PATH)=' })
+        Where-Object { $_ -notmatch '^\s*(FLASK_ENV|FIREBASE_CREDENTIALS_PATH|FIREBASE_PROJECT_ID)=' })
     $PackagedLines += 'FLASK_ENV=production'
     $PackagedLines += 'FIREBASE_CREDENTIALS_PATH=/app/service-account-key.json'
+    $PackagedLines += "FIREBASE_PROJECT_ID=$ServiceAccountProjectId"
     [System.IO.File]::WriteAllLines($PackagedEnvPath, $PackagedLines, [System.Text.UTF8Encoding]::new($false))
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -100,7 +105,17 @@ try {
     } finally {
         $Zip.Dispose()
     }
-    $Hash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $ArchiveStream = [System.IO.File]::OpenRead($ArchivePath)
+        try {
+            $Hash = [BitConverter]::ToString($Sha256.ComputeHash($ArchiveStream)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $ArchiveStream.Dispose()
+        }
+    } finally {
+        $Sha256.Dispose()
+    }
     $ChecksumText = "$Hash  $(Split-Path -Leaf $ArchivePath)" + [Environment]::NewLine
     [System.IO.File]::WriteAllText("$ArchivePath.sha256", $ChecksumText,
         [System.Text.UTF8Encoding]::new($false))

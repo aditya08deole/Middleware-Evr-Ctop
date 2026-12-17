@@ -113,11 +113,13 @@ On the trusted machine that holds the production `.env`, original
 
     .\scripts\package-deploy.ps1
 
-The script validates required values and verifies that the Firebase project
-ID in `.env` matches the service-account JSON. It creates a timestamped ZIP
-and `.sha256` file in `release-bundles\`. The ZIP contains application files
-and those three secrets; it is intentionally excluded from Git. Transfer the
-ZIP and checksum sidecar to the intended Ubuntu server. Do not email, commit,
-or upload the bundle to a public location. If the project IDs do not match,
-fix the configuration on this trusted machine and rerun the command; the
-packager will not guess which Firebase project is intended.
+The script validates the required values and service-account JSON, then
+creates a timestamped ZIP and `.sha256` file in `release-bundles\`. The ZIP
+contains the application, `.env`, `encryption.key`, and
+`service-account-key.json`; it is intentionally excluded from Git. Firebase
+Admin uses the project embedded in the service-account key, so if the local
+`.env` has a different `FIREBASE_PROJECT_ID`, the packager sets the bundled
+`.env` to the service-account project ID and leaves the original `.env`
+untouched. The service account must have access to the intended Firebase
+project. Transfer the ZIP and checksum sidecar to the intended Ubuntu server.
+Do not email, commit, or upload the credential bundle to a public location.
