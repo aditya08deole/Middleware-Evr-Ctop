@@ -82,10 +82,17 @@ class ThingSpeakService:
                 else 0
             )
 
-        # Decrypt API key if using Firebase
-        if self.use_firebase and api_key:
+        # New SQLite rows are encrypted. Older installations can still have
+        # an unencrypted ThingSpeak key.
+        if api_key and (self.use_firebase or api_key.startswith("gAAAA")):
             try:
-                api_key = self.encryption_service.decrypt(api_key)
+                if self.use_firebase:
+                    encryption = self.encryption_service
+                else:
+                    from utils.encryption import get_encryption_service
+
+                    encryption = get_encryption_service()
+                api_key = encryption.decrypt(api_key)
             except Exception as e:
                 return False, None, f"Failed to decrypt API key: {str(e)}"
 

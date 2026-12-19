@@ -83,7 +83,7 @@ wait_for_dashboard() {
 }
 
 wait_for_telemetry() {
-    python3 scripts/check_telemetry_readiness.py
+    HEALTH_URL="$HEALTH_URL" python3 scripts/check_telemetry_readiness.py
 }
 
 # ---------------------------------------------------------------------------

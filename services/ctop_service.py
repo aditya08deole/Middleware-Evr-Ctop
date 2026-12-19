@@ -137,10 +137,17 @@ class CTOPService:
             ctop_targets = []
             auth_token = device.auth_token
 
-        # Decrypt auth token if using Firebase
-        if self.use_firebase and auth_token:
+        # New SQLite rows also store encrypted credentials. Older SQLite
+        # rows can still have a plaintext token.
+        if auth_token and (self.use_firebase or auth_token.startswith("gAAAA")):
             try:
-                auth_token = self.encryption_service.decrypt(auth_token)
+                if self.use_firebase:
+                    encryption = self.encryption_service
+                else:
+                    from utils.encryption import get_encryption_service
+
+                    encryption = get_encryption_service()
+                auth_token = encryption.decrypt(auth_token)
             except Exception as e:
                 return {"error": f"Failed to decrypt auth token: {str(e)}"}
 

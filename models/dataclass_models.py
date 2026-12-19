@@ -36,6 +36,7 @@ class DeviceModel:
 
     # Device-specific configuration fields
     device_type: str = "EvaraTank"
+    other_config: Dict[str, Any] = field(default_factory=dict)
     tank_height: Optional[float] = None
     distance_field: Optional[str] = None
     temperature_field: Optional[str] = None
@@ -92,6 +93,7 @@ class DeviceModel:
             "is_active": self.is_active,
             "created_by": self.created_by,
             "device_type": self.device_type,
+            "other_config": self.other_config,
             "tank_height": self.tank_height,
             "distance_field": self.distance_field,
             "temperature_field": self.temperature_field,
@@ -134,6 +136,7 @@ class DeviceModel:
             is_active=data.get("is_active", True),
             created_by=data.get("created_by"),
             device_type=data.get("device_type", "EvaraTank"),
+            other_config=data.get("other_config") or {},
             tank_height=data.get("tank_height"),
             distance_field=data.get("distance_field"),
             temperature_field=data.get("temperature_field"),

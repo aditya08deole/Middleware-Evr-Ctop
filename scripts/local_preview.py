@@ -11,15 +11,6 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 os.environ["PREVIEW_TELEMETRY_MONITOR"] = "true"
 
-import utils  # noqa: E402
-
-
-def _disable_preview_scheduler(app):
-    return None
-
-
-utils.init_scheduler = _disable_preview_scheduler
-
 from app import app  # noqa: E402
 
 app.run(

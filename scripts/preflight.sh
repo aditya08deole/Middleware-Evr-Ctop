@@ -185,6 +185,32 @@ if [ -f .env ]; then
             fail ".env is missing ${key} (config.py raises on startup without it)"
         fi
     done
+
+    if [ -n "$PY" ] && [ -f service-account-key.json ]; then
+        if "$PY" - <<'PY'
+import json
+import shlex
+
+settings = {}
+with open(".env", encoding="utf-8-sig") as env:
+    for line in env:
+        key, separator, value = line.partition("=")
+        if separator and key.strip() in ("USE_FIREBASE", "FIREBASE_PROJECT_ID"):
+            tokens = shlex.split(value, comments=True)
+            settings[key.strip()] = tokens[0] if tokens else ""
+
+if settings.get("USE_FIREBASE", "").lower() == "true":
+    with open("service-account-key.json", encoding="utf-8-sig") as account:
+        expected = json.load(account)["project_id"]
+    if settings.get("FIREBASE_PROJECT_ID") != expected:
+        raise SystemExit(1)
+PY
+        then
+            ok "Firestore project and service account are consistent"
+        else
+            fail "FIREBASE_PROJECT_ID must match the project in service-account-key.json"
+        fi
+    fi
 fi
 
 # --- 5. instance/ must be writable by the container's user ---

@@ -39,6 +39,9 @@ instance/
 
 # Environment Variables
 .env
+.env.*
+!.env.example
+scripts/apply_*_creds*.py
 
 # Firebase
 service-account-key.json

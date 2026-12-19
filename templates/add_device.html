@@ -51,6 +51,7 @@
                             <option value="EvaraDeep" {{ 'selected' if device and device.device_type == 'EvaraDeep' }}>EvaraDeep</option>
                             <option value="EvaraTDS" {{ 'selected' if device and device.device_type == 'EvaraTDS' }}>EvaraTDS</option>
                             <option value="EvaraValve" {{ 'selected' if device and device.device_type == 'EvaraValve' }}>EvaraValve</option>
+                            <option value="Other" {{ 'selected' if device and device.device_type == 'Other' }}>Others</option>
                         </select>
                         <div class="form-text">Select the type of your IoT device</div>
                     </div>
@@ -384,6 +385,8 @@
                         </div>
                     </div>
                     
+                    {% include 'other_device_fields.html' %}
+
                     <div class="mb-3 form-check">
                         <input type="checkbox" class="form-check-input" id="is_active" name="is_active" {{ 'checked' if not device or device.is_active }}>
                         <label class="form-check-label" for="is_active">Activate device immediately</label>
@@ -399,7 +402,7 @@
                         <button type="submit" class="btn btn-primary">
                             <i class="bi bi-save"></i> {{ 'Save Changes' if device else 'Add Device' }}
                         </button>
-                        <a href="{{ '/device-detail/' + device.id if device else '/' }}" class="btn btn-secondary">
+                        <a href="{{ '/device-detail/' ~ device.id if device else '/' }}" class="btn btn-secondary">
                             <i class="bi bi-arrow-left"></i> {{ 'Cancel' if device else 'Back to Dashboard' }}
                         </a>
                     </div>
@@ -436,6 +439,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='js/other-device-fields.js') }}"></script>
 <script>
 // Sensor-field inputs (distance_field, temperature_field, meter_reading_field,
 // ...) are free-text, backed by the shared #field-options-list datalist for
@@ -523,6 +527,7 @@ function showDeviceFields(deviceType) {
     document.querySelectorAll('.field-select').forEach(el => {
         el.removeAttribute('required');
     });
+    otherDeviceFields.setActive(deviceType === 'Other');
     
     // Show relevant fields and make them required
     if (deviceType === 'EvaraTank') {
@@ -691,6 +696,9 @@ document.getElementById('device-form').addEventListener('submit', function(e) {
             showAlert('Please fill in all required EvaraTDS configuration fields', 'warning');
             return;
         }
+    } else if (deviceType === 'Other') {
+        if (!otherDeviceFields.validate()) return;
+        Object.assign(data, otherDeviceFields.values());
     }
     
     // Basic validation — auth_token/api_key/emqx_password are only

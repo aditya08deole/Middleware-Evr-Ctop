@@ -4,7 +4,11 @@ from firebase.auth_service import AuthService
 from models.dataclass_models import DeviceModel, LogModel
 from services import ThingSpeakService, PreprocessService, CTOPService
 from middleware import handle_errors
-from middleware.validation_middleware import validate_device_data, is_valid_url
+from middleware.validation_middleware import (
+    is_valid_url,
+    validate_device_data,
+    validate_other_device_config,
+)
 from utils.encryption import get_encryption_service
 from datetime import datetime
 from utils.local_device_store import local_device_store
@@ -103,6 +107,11 @@ def add_device():
         longitude=encrypted_data.get("longitude"),
         is_active=encrypted_data.get("is_active", True),
         device_type=encrypted_data["device_type"],
+        other_config=(
+            encrypted_data["other_config"]
+            if encrypted_data["device_type"] == "Other"
+            else {}
+        ),
         tank_height=encrypted_data.get("tank_height"),
         distance_field=encrypted_data.get("distance_field"),
         temperature_field=encrypted_data.get("temperature_field"),
@@ -150,8 +159,9 @@ def add_device():
                 500,
             )
 
-        # If EMQX device, start MQTT subscription immediately
-        if data_source == "emqx":
+        preview = current_app.extensions.get("telemetry_monitor") is not None
+        # The preview observes sources with its own monitor.
+        if data_source == "emqx" and not preview:
             try:
                 from utils.scheduler_firestore import emqx_service
 
@@ -167,24 +177,25 @@ def add_device():
         # Trigger an immediate single pipeline run so status is set right away
         # (success / inactive / error) instead of staying PENDING until the next
         # 15-second scheduler tick.
-        try:
-            from utils.scheduler_firestore import process_device_safe
-            import threading
+        if not preview:
+            try:
+                from utils.scheduler_firestore import process_device_safe
+                import threading
 
-            t = threading.Thread(
-                target=process_device_safe,
-                args=(device_id, full_device_data),
-                daemon=True,
-                name=f"initial-sync-{device_id}",
-            )
-            t.start()
-            current_app.logger.info(
-                f"Initial sync triggered for new device {device_id}"
-            )
-        except Exception as sync_err:
-            current_app.logger.warning(
-                f"Initial sync thread failed for device {device_id}: {sync_err}"
-            )
+                t = threading.Thread(
+                    target=process_device_safe,
+                    args=(device_id, full_device_data),
+                    daemon=True,
+                    name=f"initial-sync-{device_id}",
+                )
+                t.start()
+                current_app.logger.info(
+                    f"Initial sync triggered for new device {device_id}"
+                )
+            except Exception as sync_err:
+                current_app.logger.warning(
+                    f"Initial sync thread failed for device {device_id}: {sync_err}"
+                )
 
         # Log the creation
         firestore_service.create_log(
@@ -234,6 +245,18 @@ def update_device(device_id):
     # it. A request body is still required, just not every field in it.
     if not data:
         return jsonify({"success": False, "error": "Request body is required"}), 400
+
+    effective_device = {**device, **data}
+    try:
+        validate_other_device_config(effective_device)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    if "other_config" in data:
+        data["other_config"] = (
+            effective_device["other_config"]
+            if effective_device["device_type"] == "Other"
+            else {}
+        )
 
     # Removing validate_device_data (above) dropped format/range checks
     # entirely on update — a PUT could silently write an invalid
@@ -395,6 +418,7 @@ def update_device(device_id):
             "longitude",
             "is_active",
             "device_type",
+            "other_config",
             "tank_height",
             "distance_field",
             "temperature_field",
@@ -432,7 +456,8 @@ def update_device(device_id):
             **device,
             **updates,
         }
-        if updated_device.get("data_source") == "emqx":
+        preview = current_app.extensions.get("telemetry_monitor") is not None
+        if updated_device.get("data_source") == "emqx" and not preview:
             try:
                 from utils.scheduler_firestore import emqx_service
 

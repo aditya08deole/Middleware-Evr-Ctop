@@ -3,6 +3,66 @@ from flask import request, jsonify
 import re
 
 
+def validate_other_device_config(data):
+    """Validate and normalize the field routing for an Other device."""
+    if data.get("device_type") != "Other":
+        return
+    config = data.get("other_config")
+    if not isinstance(config, dict):
+        raise ValueError("Add a device type name and at least one field mapping.")
+    type_name = config.get("type_name")
+    if (
+        not isinstance(type_name, str)
+        or not 1 <= len(type_name.strip()) <= 80
+        or not type_name.strip().isprintable()
+    ):
+        raise ValueError("Enter a device type name between 1 and 80 characters.")
+    fields = config.get("fields")
+    if not isinstance(fields, list) or not 1 <= len(fields) <= 32:
+        raise ValueError("Add between 1 and 32 field mappings.")
+    clean_fields = []
+    destinations = set()
+    for mapping in fields:
+        if not isinstance(mapping, dict):
+            raise ValueError("Each mapping needs a source field and a CTOP key.")
+        source, target = (mapping.get(key) for key in ("source", "target"))
+        if not all(
+            isinstance(key, str)
+            and 1 <= len(key.strip()) <= 128
+            and key.strip().isprintable()
+            for key in (source, target)
+        ):
+            raise ValueError("Enter a source field and CTOP key for every mapping.")
+        source, target = source.strip(), target.strip()
+        if data.get("data_source", "thingspeak") == "thingspeak" and not re.fullmatch(
+            r"field[1-8]", source
+        ):
+            raise ValueError("ThingSpeak source fields must be field1 through field8.")
+        if data.get("data_source") == "emqx" and source in {
+            "created_at",
+            "entry_id",
+            "_mqtt_positional_fields",
+        }:
+            raise ValueError(
+                "Map an MQTT sensor field rather than a middleware metadata field."
+            )
+        if target in destinations:
+            raise ValueError(f"CTOP key {target!r} is mapped more than once.")
+        destinations.add(target)
+        value_type = mapping.get("value_type", "raw")
+        if value_type not in ("raw", "number"):
+            raise ValueError("Select As received or Number for each mapping.")
+        clean_fields.append(
+            {"source": source, "target": target, "value_type": value_type}
+        )
+    if data.get("filtering_method", "none") not in ("none", "average", "median"):
+        raise ValueError("Select None, Mean, or Median.")
+    window = data.get("filter_window", 5)
+    if type(window) is not int or not 1 <= window <= 50:
+        raise ValueError("Filter window must be an integer between 1 and 50.")
+    data["other_config"] = {"type_name": type_name.strip(), "fields": clean_fields}
+
+
 def validate_device_data(f):
     """Decorator to validate device data (supports ThingSpeak and EMQX platforms)"""
 
@@ -26,6 +86,11 @@ def validate_device_data(f):
                 ),
                 400,
             )
+
+        try:
+            validate_other_device_config(data)
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
 
         # Common required fields (both platforms need these)
         common_required = ["name", "ctop_url_1", "auth_token"]

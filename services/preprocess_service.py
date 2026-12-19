@@ -1,9 +1,11 @@
 import json
+import math
 import re
 import threading
 from collections import deque
 from datetime import datetime
 from models import db, Device, ProcessedData
+from services.emqx_service import MQTT_POSITIONAL_FIELDS
 
 # Matches a ThingSpeak-style positional field name (field1-field8). EMQX
 # named-key payloads get these synthesized too (see EMQXService.
@@ -16,8 +18,56 @@ _FIELDN_PATTERN = re.compile(r"^field[1-8]$")
 
 # Metadata/synthesized keys that never indicate a genuine named-key payload
 # on their own — present in every EMQX feed regardless of device schema.
-_EMQX_FEED_METADATA_KEYS = {"created_at", "entry_id"} | {
-    f"field{i}" for i in range(1, 9)
+_EMQX_FEED_METADATA_KEYS = {
+    "created_at",
+    "entry_id",
+    "timestamp",
+    "device_id",
+    "id",
+    MQTT_POSITIONAL_FIELDS,
+}
+
+
+def _field_name(value):
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+# Only names that describe the same measurement in the same units belong here.
+# In particular, a tank's water level is not the sensor's air gap.
+_DISTANCE = frozenset(
+    ("distance", "distancecm", "rawdistance", "rawdistancecm", "distancerawcm")
+)
+_TEMPERATURE = frozenset(
+    ("temperature", "temperaturec", "temperaturecelsius", "temp", "tempc")
+)
+_FLOW_RATE = frozenset(("flowrate",))
+
+_SENSOR_NAMES = {
+    "EvaraTank": {"distance_field": _DISTANCE, "temperature_field": _TEMPERATURE},
+    "EvaraFlow": {
+        "flow_rate_field": _FLOW_RATE | {"flowratem3hr", "flowratem3h"},
+        "meter_reading_field": frozenset(
+            ("totalliters", "totallitres", "waterconsumption", "meterreading")
+        ),
+    },
+    "EvaraValve": {
+        "flow_rate_field": _FLOW_RATE | {"flowratelpm", "flowratelmin"},
+        "liters_field": frozenset(
+            (
+                "liters",
+                "litres",
+                "litersdispensed",
+                "litresdispensed",
+                "sessionliters",
+                "sessionlitres",
+            )
+        ),
+    },
+    "EvaraDeep": {"distance_field": _DISTANCE | {"depth", "depthcm"}},
+    "EvaraTDS": {
+        "temperature_field": _TEMPERATURE,
+        "tds_field": frozenset(("tds", "tdsppm", "totaldissolvedsolids")),
+    },
 }
 
 # Default outbound CTOP JSON key for each (device_type, internal processed
@@ -92,6 +142,7 @@ class PreprocessService:
         # tick), so keeping history here lets the window actually span
         # consecutive polls.
         self._filter_history = {}
+        self._filtered_entries = {}
         self._filter_history_lock = threading.Lock()
         # Bound history length regardless of configured filter_window so a
         # large/misconfigured window can't grow memory unbounded per device.
@@ -117,6 +168,7 @@ class PreprocessService:
         # won't change tick-to-tick without a config edit.
         self._warned_emqx_field_mapping = set()
         self._warned_emqx_field_mapping_lock = threading.Lock()
+        self._warned_unresolved_fields = set()
 
     def preprocess_data(self, device_id, raw_data, device_data=None):
         """
@@ -143,41 +195,43 @@ class PreprocessService:
         if not raw_data or "feeds" not in raw_data:
             return False, None, "Invalid data format: missing 'feeds'"
 
-        if device_data and device_data.get("data_source") == "emqx":
-            self._check_emqx_field_mapping(device_id, device_data, raw_data["feeds"])
-
         processed_entries = []
         skipped_count = 0
 
         try:
-            # Handle device type specific preprocessing
-            if device.device_type == "EvaraTank":
-                processed_entries = self._preprocess_evaratank(
-                    device_id, device, raw_data["feeds"]
+            feeds = raw_data["feeds"]
+            channel = raw_data.get("channel")
+            labels = (
+                {
+                    key: _field_name(value)
+                    for key, value in channel.items()
+                    if _FIELDN_PATTERN.fullmatch(key)
+                }
+                if isinstance(channel, dict)
+                else {}
+            )
+            preprocessors = {
+                "EvaraTank": self._preprocess_evaratank,
+                "EvaraFlow": self._preprocess_evaraflow,
+                "EvaraValve": self._preprocess_evaravalve,
+                "EvaraDeep": self._preprocess_evaradeep,
+                "EvaraTDS": self._preprocess_evaratds,
+            }
+            if device.device_type in preprocessors:
+                self._check_emqx_field_mapping(device_id, device, feeds)
+                processed_entries = preprocessors[device.device_type](
+                    device_id, device, feeds, labels
                 )
-            elif device.device_type == "EvaraFlow":
-                processed_entries = self._preprocess_evaraflow(
-                    device_id, device, raw_data["feeds"]
-                )
-            elif device.device_type == "EvaraValve":
-                processed_entries = self._preprocess_evaravalve(
-                    device_id, device, raw_data["feeds"]
-                )
-            elif device.device_type == "EvaraDeep":
-                processed_entries = self._preprocess_evaradeep(
-                    device_id, device, raw_data["feeds"]
-                )
-            elif device.device_type == "EvaraTDS":
-                processed_entries = self._preprocess_evaratds(
-                    device_id, device, raw_data["feeds"]
-                )
+            elif device.device_type == "Other":
+                processed_entries = self._preprocess_other(device_id, device, feeds)
+                skipped_count = len(feeds) - len(processed_entries)
             else:
                 # Default passthrough preprocessing for unrecognized device types
                 logger = self._get_logger()
                 logger.warning(
                     f"Unknown device_type '{device.device_type}' for device {getattr(device, 'id', device_id)} — using generic field passthrough."
                 )
-                for feed in raw_data["feeds"]:
+                for feed in feeds:
                     processed = self._process_feed(feed, device)
 
                     if processed:
@@ -195,69 +249,164 @@ class PreprocessService:
             self._log_preprocess(device, 0, 0, error)
             return False, None, error
 
-    def _check_emqx_field_mapping(self, device_id, device_data, feeds):
-        """
-        Warn (once per device) when an EMQX device's sensor-field config
-        (distance_field, flow_rate_field, etc.) still points at a bare
-        ThingSpeak-style 'fieldN' name while the actual MQTT payload is a
-        named-key JSON message (e.g. {"flow_rate": ..., "total_liters": ...}).
+    def _preprocess_other(self, device_id, device, feeds):
+        """Route configured scalar values, applying only the selected filter."""
+        feeds = [feed for feed in feeds if feed.get("entry_id")]
+        payloads = [{} for _ in feeds]
+        method = device.filtering_method
+        window = device.filter_window or 5
+        for mapping in device.other_config.get("fields", []):
+            source, target = mapping["source"], mapping["target"]
+            use_number = mapping["value_type"] == "number"
+            values = [
+                (
+                    None
+                    if _FIELDN_PATTERN.fullmatch(source)
+                    and self._is_named_mqtt_feed(device, feed)
+                    else feed.get(source)
+                )
+                for feed in feeds
+            ]
+            if method in ("average", "median"):
+                # Keep each mapping's history separate, including after a source edit.
+                source_id = (
+                    (device.emqx_broker_url, device.emqx_topic)
+                    if device.data_source == "emqx"
+                    else device.channel_id
+                )
+                key = (
+                    "other",
+                    device.data_source,
+                    source_id,
+                    source,
+                    target,
+                    method,
+                    window,
+                )
+                numbers = self._apply_streaming_filter(
+                    device_id,
+                    key,
+                    [self._safe_numeric(value) for value in values],
+                    window,
+                    method,
+                    entry_ids=[str(feed["entry_id"]) for feed in feeds],
+                )
+            else:
+                numbers = [
+                    self._safe_numeric(value) if use_number else None
+                    for value in values
+                ]
 
-        EMQXService._mqtt_message_to_feed() synthesizes a field1..field8
-        mapping for named-key payloads from whichever keys happen to be
-        present in the first message seen after each process restart
-        (alphabetically sorted) — it is NOT a stable, documented contract,
-        and a transient missing key in that first message can shift every
-        later field assignment. The feed also always carries the original
-        named keys verbatim, so the deterministic, restart-safe way to
-        configure an EMQX device is the literal JSON key name (e.g.
-        'flow_rate') rather than 'field2'. This is exactly the mismatch
-        that made EVT-EF-004 silently report FlowRate=0 while still
-        "successfully" preprocessing — field2 was actually node_id's string
-        value, not flow_rate, with nothing in the logs ever pointing at why.
-        """
+            for payload, value, number in zip(payloads, values, numbers):
+                if number is not None:
+                    payload[target] = float(number)
+                elif not use_number and (
+                    isinstance(value, (str, int, bool))
+                    or isinstance(value, float)
+                    and math.isfinite(value)
+                ):
+                    payload[target] = value
+
+        return [
+            {
+                "entry_id": feed["entry_id"],
+                "LCT": (
+                    self._parse_timestamp(feed.get("created_at"))
+                    if feed.get("created_at")
+                    else None
+                ),
+                "CTOPFields": payload,
+            }
+            for feed, payload in zip(feeds, payloads)
+            if payload
+        ]
+
+    @staticmethod
+    def _is_named_mqtt_feed(device, feed):
+        if getattr(device, "data_source", None) != "emqx":
+            return False
+        if MQTT_POSITIONAL_FIELDS in feed:
+            return not feed[MQTT_POSITIONAL_FIELDS]
+        # Older queued rows have no marker. Their original named keys are
+        # still available alongside the generated field slots.
+        return any(
+            key not in _EMQX_FEED_METADATA_KEYS and not _FIELDN_PATTERN.fullmatch(key)
+            for key in feed
+        )
+
+    def _check_emqx_field_mapping(self, device_id, device, feeds):
+        """Explain why generated MQTT slots are ignored for known device types."""
+        guessed = [
+            f"{attr}={getattr(device, attr)}"
+            for attr in _SENSOR_NAMES[device.device_type]
+            if _FIELDN_PATTERN.fullmatch(getattr(device, attr) or "")
+        ]
+        if not guessed or not any(
+            self._is_named_mqtt_feed(device, feed) for feed in feeds
+        ):
+            return
+
         with self._warned_emqx_field_mapping_lock:
             if device_id in self._warned_emqx_field_mapping:
                 return
-
-        sample_feed = feeds[-1] if feeds else None
-        if not sample_feed:
-            return
-
-        named_keys = sorted(k for k in sample_feed if k not in _EMQX_FEED_METADATA_KEYS)
-        if not named_keys:
-            # Already in ThingSpeak-style field1..field8 format — fieldN
-            # configuration is correct and expected here, nothing to warn.
-            return
-
-        field_attrs = (
-            "distance_field",
-            "temperature_field",
-            "meter_reading_field",
-            "flow_rate_field",
-            "liters_field",
-            "tds_field",
-        )
-        guessed = [
-            attr
-            for attr in field_attrs
-            if _FIELDN_PATTERN.match(str(device_data.get(attr) or ""))
-        ]
-        if not guessed:
-            return
-
-        with self._warned_emqx_field_mapping_lock:
             self._warned_emqx_field_mapping.add(device_id)
 
-        logger = self._get_logger()
-        logger.warning(
-            f"EMQX device {device_data.get('name', device_id)} ({device_id}): "
-            f"{', '.join(f'{attr}={device_data.get(attr)}' for attr in guessed)} "
-            f"use positional field-N names, but this device's MQTT payload has "
-            f"named keys: {named_keys}. Positional field-N assignment for "
-            f"named-key payloads is not guaranteed stable across restarts — "
-            f"reconfigure these to the literal JSON key name instead (e.g. "
-            f"flow_rate_field='flow_rate') for a deterministic mapping."
+        self._get_logger().warning(
+            "EMQX device %s (%s): %s use positional field-N names. "
+            "Generated positions are ignored for named MQTT readings. "
+            "The middleware resolves recognized sensor names such as flow_rate.",
+            device.name,
+            device_id,
+            ", ".join(guessed),
         )
+
+    def _sensor_value(self, device_id, device, feed, attr, labels):
+        fields = _SENSOR_NAMES[device.device_type]
+        aliases = fields[attr]
+        configured = getattr(device, attr)
+        named_mqtt = self._is_named_mqtt_feed(device, feed)
+        labels = labels or {}
+        configured_name = labels.get(configured, _field_name(configured))
+        wrong_sensor = any(
+            configured_name in other_names
+            for other_attr, other_names in fields.items()
+            if other_attr != attr
+        )
+        positional = _FIELDN_PATTERN.fullmatch(configured or "")
+        generated_slot = named_mqtt and positional
+        better_label = (
+            positional
+            and configured_name not in aliases
+            and any(label in aliases for label in labels.values())
+        )
+        if configured and not (wrong_sensor or generated_slot or better_label):
+            value = self._safe_numeric(feed.get(configured))
+            if value is not None:
+                return value
+
+        matches = {
+            value
+            for key, raw in feed.items()
+            if labels.get(key, _field_name(key)) in aliases
+            if (value := self._safe_numeric(raw)) is not None
+        }
+        if len(matches) == 1:
+            return next(iter(matches))
+
+        reason = "conflicting sensor values" if matches else "no usable matching field"
+        warning = (device_id, attr, configured, reason)
+        with self._warned_emqx_field_mapping_lock:
+            if warning in self._warned_unresolved_fields:
+                return None
+            self._warned_unresolved_fields.add(warning)
+        self._get_logger().warning(
+            "Device %s: cannot resolve %s (configured as %r): %s",
+            device_id,
+            attr,
+            configured,
+            reason,
+        )
+        return None
 
     def _process_feed(self, feed, device):
         """
@@ -307,7 +456,7 @@ class PreprocessService:
 
         return processed
 
-    def _preprocess_evaratank(self, device_id, device, feeds):
+    def _preprocess_evaratank(self, device_id, device, feeds, labels=None):
         """
         Preprocess EvaraTank specific data with temperature compensation and filtering
 
@@ -321,11 +470,7 @@ class PreprocessService:
         processed_entries = []
 
         # Validate EvaraTank configuration
-        if (
-            not device.tank_height
-            or not device.distance_field
-            or not device.temperature_field
-        ):
+        if not device.tank_height:
             return processed_entries
 
         # Extract distance and temperature values from all feeds
@@ -337,8 +482,12 @@ class PreprocessService:
             if not feed.get("entry_id"):
                 continue
 
-            distance = self._safe_numeric(feed.get(device.distance_field))
-            temperature = self._safe_numeric(feed.get(device.temperature_field))
+            distance = self._sensor_value(
+                device_id, device, feed, "distance_field", labels
+            )
+            temperature = self._sensor_value(
+                device_id, device, feed, "temperature_field", labels
+            )
 
             # Keep genuinely missing fields as None (not 0) — the filter
             # functions below already handle None correctly (skip it from
@@ -423,7 +572,7 @@ class PreprocessService:
 
         return processed_entries
 
-    def _preprocess_evaraflow(self, device_id, device, feeds):
+    def _preprocess_evaraflow(self, device_id, device, feeds, labels=None):
         """
         Preprocess EvaraFlow specific data with meter reading and flow rate
 
@@ -436,10 +585,6 @@ class PreprocessService:
         """
         processed_entries = []
 
-        # Validate EvaraFlow configuration
-        if not device.meter_reading_field or not device.flow_rate_field:
-            return processed_entries
-
         # Extract meter reading and flow rate values from all feeds
         meter_values = []
         flow_rate_values = []
@@ -449,8 +594,12 @@ class PreprocessService:
             if not feed.get("entry_id"):
                 continue
 
-            meter_reading = self._safe_numeric(feed.get(device.meter_reading_field))
-            flow_rate = self._safe_numeric(feed.get(device.flow_rate_field))
+            meter_reading = self._sensor_value(
+                device_id, device, feed, "meter_reading_field", labels
+            )
+            flow_rate = self._sensor_value(
+                device_id, device, feed, "flow_rate_field", labels
+            )
 
             # Keep missing fields as None — see _preprocess_evaratank for why.
             meter_values.append(meter_reading)
@@ -497,6 +646,7 @@ class PreprocessService:
                 continue
 
             cache_key = (device_id, "meter_reading")
+            named_mqtt = self._is_named_mqtt_feed(device, feed)
             if meter_val is not None:
                 with self._last_cumulative_lock:
                     self._last_cumulative_value[cache_key] = meter_val
@@ -507,8 +657,22 @@ class PreprocessService:
                 # dropping the field, so CTOP's required water_consumption
                 # parameter is always present when there's a real reading
                 # to send at all.
+                if named_mqtt and any(
+                    raw is not None
+                    and _field_name(key)
+                    in _SENSOR_NAMES["EvaraFlow"]["meter_reading_field"]
+                    for key, raw in feed.items()
+                ):
+                    # The frame reports a total, but it could not be resolved.
+                    # Carry forward only when a fresh total was absent.
+                    continue
                 with self._last_cumulative_lock:
                     meter_val = self._last_cumulative_value.get(cache_key)
+
+            # Named MQTT frames must resolve a real flow reading. Wait for a
+            # measured total before producing CTOP's required pair of fields.
+            if named_mqtt and (flow_val is None or meter_val is None):
+                continue
 
             processed = {
                 "LCT": (
@@ -539,7 +703,7 @@ class PreprocessService:
 
         return processed_entries
 
-    def _preprocess_evaravalve(self, device_id, device, feeds):
+    def _preprocess_evaravalve(self, device_id, device, feeds, labels=None):
         """
         Preprocess EvaraValve specific data with flow rate and liters
 
@@ -552,10 +716,6 @@ class PreprocessService:
         """
         processed_entries = []
 
-        # Validate EvaraValve configuration
-        if not device.flow_rate_field or not device.liters_field:
-            return processed_entries
-
         # Extract flow rate and liters values from all feeds
         flow_rate_values = []
         liters_values = []
@@ -565,8 +725,10 @@ class PreprocessService:
             if not feed.get("entry_id"):
                 continue
 
-            flow_rate = self._safe_numeric(feed.get(device.flow_rate_field))
-            liters = self._safe_numeric(feed.get(device.liters_field))
+            flow_rate = self._sensor_value(
+                device_id, device, feed, "flow_rate_field", labels
+            )
+            liters = self._sensor_value(device_id, device, feed, "liters_field", labels)
 
             # Keep missing fields as None — see _preprocess_evaratank for why.
             flow_rate_values.append(flow_rate)
@@ -606,6 +768,11 @@ class PreprocessService:
             if flow_val is None and liters_val is None:
                 continue
 
+            if self._is_named_mqtt_feed(device, feed) and (
+                flow_val is None or liters_val is None
+            ):
+                continue
+
             processed = {
                 "LCT": (
                     self._parse_timestamp(feed.get("created_at"))
@@ -635,7 +802,7 @@ class PreprocessService:
 
         return processed_entries
 
-    def _preprocess_evaradeep(self, device_id, device, feeds):
+    def _preprocess_evaradeep(self, device_id, device, feeds, labels=None):
         """
         Preprocess EvaraDeep specific data with distance in cm
 
@@ -648,10 +815,6 @@ class PreprocessService:
         """
         processed_entries = []
 
-        # Validate EvaraDeep configuration
-        if not device.distance_field:
-            return processed_entries
-
         # Extract distance values from all feeds
         distance_values = []
         feed_entries = []
@@ -660,7 +823,9 @@ class PreprocessService:
             if not feed.get("entry_id"):
                 continue
 
-            distance = self._safe_numeric(feed.get(device.distance_field))
+            distance = self._sensor_value(
+                device_id, device, feed, "distance_field", labels
+            )
 
             # Keep missing distance as None — see _preprocess_evaratank for why.
             distance_values.append(distance)
@@ -710,7 +875,7 @@ class PreprocessService:
 
         return processed_entries
 
-    def _preprocess_evaratds(self, device_id, device, feeds):
+    def _preprocess_evaratds(self, device_id, device, feeds, labels=None):
         """
         Preprocess EvaraTDS specific data with temperature and TDS in ppm
 
@@ -723,10 +888,6 @@ class PreprocessService:
         """
         processed_entries = []
 
-        # Validate EvaraTDS configuration
-        if not device.temperature_field or not device.tds_field:
-            return processed_entries
-
         # Extract temperature and TDS values from all feeds
         temperature_values = []
         tds_values = []
@@ -736,8 +897,10 @@ class PreprocessService:
             if not feed.get("entry_id"):
                 continue
 
-            temperature = self._safe_numeric(feed.get(device.temperature_field))
-            tds = self._safe_numeric(feed.get(device.tds_field))
+            temperature = self._sensor_value(
+                device_id, device, feed, "temperature_field", labels
+            )
+            tds = self._sensor_value(device_id, device, feed, "tds_field", labels)
 
             # Keep missing fields as None — see _preprocess_evaratank for why.
             temperature_values.append(temperature)
@@ -928,7 +1091,9 @@ class PreprocessService:
         """Arithmetic mean of a non-empty list of numbers."""
         return sum(values) / len(values)
 
-    def _apply_streaming_filter(self, device_id, field_key, new_values, window, method):
+    def _apply_streaming_filter(
+        self, device_id, field_key, new_values, window, method, *, entry_ids=None
+    ):
         """
         Trailing-window median/average filter with state carried across
         calls in self._filter_history, keyed by (device_id, field_key).
@@ -951,6 +1116,7 @@ class PreprocessService:
                 contain None for a missing reading)
             window: configured filter window size
             method: 'median' or 'average'
+            entry_ids: Optional reading IDs so retries reuse the original filtered value.
 
         Returns:
             list: filtered values, same length/order as new_values
@@ -963,12 +1129,21 @@ class PreprocessService:
             history = self._filter_history.setdefault(
                 key, deque(maxlen=self._MAX_FILTER_HISTORY)
             )
+            entries = (
+                self._filtered_entries.setdefault(key, {})
+                if entry_ids is not None
+                else None
+            )
 
-            for value in new_values:
+            for index, value in enumerate(new_values):
                 if value is None:
                     # Don't let a missing reading dilute the history with a
                     # fabricated value — just pass the gap through.
                     filtered.append(None)
+                    continue
+
+                if entries is not None and entry_ids[index] in entries:
+                    filtered.append(entries[entry_ids[index]])
                     continue
 
                 history.append(value)
@@ -978,6 +1153,11 @@ class PreprocessService:
                     filtered.append(self._median_of(window_values))
                 else:
                     filtered.append(self._average_of(window_values))
+
+                if entries is not None:
+                    entries[entry_ids[index]] = filtered[-1]
+                    if len(entries) > self._MAX_FILTER_HISTORY:
+                        del entries[next(iter(entries))]
 
         return filtered
 
@@ -1014,7 +1194,7 @@ class PreprocessService:
         Use this instead of _convert_value when the result will be used in math operations.
         """
         result = self._convert_value(value)
-        if isinstance(result, (int, float)):
+        if type(result) is int or (isinstance(result, float) and math.isfinite(result)):
             return result
         return None
 
@@ -1049,6 +1229,9 @@ class PreprocessService:
 
         if not device:
             return []
+
+        if device.device_type == "Other":
+            return [entry["CTOPFields"] for entry in processed_data]
 
         known_device_types = {
             "EvaraTank",

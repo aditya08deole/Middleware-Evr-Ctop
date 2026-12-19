@@ -655,46 +655,45 @@ def scheduled_job():
 
 
 def sync_mirror_job():
-    """
-    Sync job that runs every hour to reconcile local mirror with Firebase.
-    This is the only 'official' sync point that performs cloud writes.
-    """
-    logger.info("Starting hourly sync: Local Mirror <-> Firebase")
+    """Publish delivery counters and cursors once per hour."""
+    if telemetry_worker_active():
+        local_device_store.sync_to_firebase()
 
-    # 1. Write back any entry_id updates and stats to Firebase
-    local_device_store.sync_to_firebase()
 
-    # 2. Pull any remote changes (new devices, edited settings) from Firebase
-    local_device_store.sync_from_firebase()
+def refresh_configuration_job():
+    """Refresh targets and MQTT settings independently of delivery counters."""
+    if not telemetry_worker_active():
+        return
+    from utils.delivery_config import refresh_delivery_config
+    from utils.device_cache import device_cache
 
-    # 3. Refresh the CTOP host registry + field-mapping caches. These are
-    # per-process in-memory globals (services/ctop_service.py,
-    # services/preprocess_service.py), but this app runs under Gunicorn
-    # with multiple worker processes (see _acquire_scheduler_ownership
-    # below) and only ONE of them actually owns this scheduler — so a
-    # Settings save handled by a *different* worker updates Firestore
-    # correctly but never reaches the worker that actually sends data,
-    # which kept using a stale registry/mapping indefinitely despite the
-    # Settings UI claiming changes "apply immediately." This hourly job
-    # already runs inside the scheduler-owning worker, so it's the right
-    # place to pick up those changes without needing a restart — same
-    # one-hour bound devices/settings changes already have via step 2.
+    def active_mqtt_devices():
+        return {
+            d["id"]: d
+            for d in device_cache.get_devices()
+            if d.get("data_source") == "emqx"
+        }
+
+    previous = active_mqtt_devices()
     try:
-        from firebase.firestore_service import FirestoreService
-        from services.ctop_service import set_ctop_hosts
-        from services.preprocess_service import set_ctop_field_map_overrides
+        refresh_delivery_config()
+    except Exception as exc:
+        logger.warning("Could not refresh delivery configuration: %s", exc)
+        return
+    if not telemetry_worker_active():
+        return
 
-        fs = FirestoreService()
-        hosts_doc = fs.get_named_settings("ctop_hosts")
-        if hosts_doc.get("hosts"):
-            set_ctop_hosts(hosts_doc["hosts"])
-
-        mapping_doc = fs.get_named_settings("ctop_field_mapping")
-        set_ctop_field_map_overrides(mapping_doc.get("overrides") or {})
-    except Exception as e:
-        logger.warning(f"Could not refresh CTOP hosts/field-mapping caches: {e}")
-
-    logger.info("Hourly sync complete.")
+    current = active_mqtt_devices()
+    for device_id, old in previous.items():
+        new = current.get(device_id)
+        if new is None:
+            emqx_service.unsubscribe_device(device_id)
+        elif any(
+            old.get(key) != new.get(key)
+            for key in old.keys() | new.keys()
+            if key.startswith("emqx_")
+        ):
+            emqx_service.subscribe_device(device_id, new)
 
 
 _scheduler_lock_file = None  # kept referenced so the OS-level lock isn't released by GC
@@ -742,6 +741,7 @@ def init_scheduler(app):
         )
         return
 
+    emqx_service.use_installation_client_ids()
     interval_seconds = Config.SCHEDULER_INTERVAL_SECONDS
 
     # Add the scheduled job
@@ -758,7 +758,18 @@ def init_scheduler(app):
         func=sync_mirror_job,
         trigger=IntervalTrigger(hours=1),
         id="mirror_sync_job",
-        name="Hourly Mirror Sync (Local <-> Firebase)",
+        name="Hourly Delivery Progress Sync",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        func=refresh_configuration_job,
+        trigger=IntervalTrigger(
+            seconds=max(
+                60, int(os.environ.get("DELIVERY_CONFIG_REFRESH_SECONDS", "120"))
+            )
+        ),
+        id="delivery_config_refresh",
+        name="Delivery Configuration Refresh",
         replace_existing=True,
     )
 
@@ -769,18 +780,21 @@ def init_scheduler(app):
         scheduler.start(paused=True)
 
         def activate_worker():
+            from utils.delivery_config import refresh_delivery_config
+            from utils.device_cache import device_cache
+
+            refresh_delivery_config()
+            if not _worker_lease.owns_current_lease:
+                raise RuntimeError(
+                    "The lease expired while refreshing device configuration"
+                )
+            emqx_service.subscribe_all_devices(device_cache.get_devices())
+            if not _worker_lease.owns_current_lease:
+                raise RuntimeError(
+                    "The lease expired while starting MQTT subscriptions"
+                )
             scheduler.resume()
             logger.info("This host acquired the shared telemetry worker lease")
-            try:
-                from utils.device_cache import device_cache
-
-                devices = device_cache.get_devices()
-                if devices:
-                    emqx_service.subscribe_all_devices(devices)
-            except Exception as e:
-                logger.warning(
-                    "Failed to subscribe EMQX devices after lease acquisition: %s", e
-                )
 
         def deactivate_worker():
             if scheduler.running:
@@ -819,6 +833,15 @@ def init_scheduler(app):
 def telemetry_worker_active():
     """Return whether this host currently owns the shared telemetry lease."""
     return bool(_worker_lease and _worker_lease.active)
+
+
+def telemetry_worker_role():
+    """Distinguish a verified standby from a worker with no confirmed leader."""
+    if telemetry_worker_active():
+        return "running"
+    if _worker_lease and _worker_lease.peer_active:
+        return "standby"
+    return "waiting-for-worker"
 
 
 def reschedule_job(seconds):

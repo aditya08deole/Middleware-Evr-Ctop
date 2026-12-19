@@ -558,6 +558,7 @@ def init_scheduler(app):
     preprocess_service = PreprocessService()
     ctop_service = CTOPService()
     emqx_service = EMQXService()
+    emqx_service.use_installation_client_ids()
 
     interval_minutes = Config.SCHEDULER_INTERVAL_SECONDS / 60
 

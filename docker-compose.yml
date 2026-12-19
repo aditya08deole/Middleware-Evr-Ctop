@@ -45,6 +45,11 @@ services:
       - "127.0.0.1:8090:8090"
     env_file:
       - .env
+    environment:
+      FLASK_ENV: production
+      PREVIEW_TELEMETRY_MONITOR: "false"
+      FIREBASE_CREDENTIALS_PATH: /app/service-account-key.json
+      ENCRYPTION_KEY_FILE_PATH: /app/encryption.key
     volumes:
       # SQLite mirror + scheduler lock. Must persist across rebuilds.
       - ./instance:/app/instance

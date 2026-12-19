@@ -19,6 +19,7 @@ function showDeviceTypeFields(deviceType) {
         el.removeAttribute('required');
     });
     document.getElementById('tank-height').removeAttribute('required');
+    otherDeviceFields.setActive(deviceType === 'Other');
 
     if (deviceType === 'EvaraTank') {
         document.getElementById('evaratank-fields').style.display = 'block';
@@ -55,6 +56,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const deviceTypeSelect = document.getElementById('device-type');
     if (deviceTypeSelect) {
         deviceTypeSelect.addEventListener('change', () => showDeviceTypeFields(deviceTypeSelect.value));
+        showDeviceTypeFields(deviceTypeSelect.value);
     }
 });
 
@@ -172,7 +174,7 @@ function previousStep() {
 
 function validateStep(step) {
     const stepElement = document.getElementById(`step-${step}`);
-    const inputs = stepElement.querySelectorAll('input[required], select[required]');
+    const inputs = stepElement.querySelectorAll('input[required]:not(:disabled), select[required]:not(:disabled)');
     let isValid = true;
 
     inputs.forEach(input => {
@@ -275,6 +277,9 @@ function validateStep(step) {
             isValid = false;
             showAlert('Please select a device type', 'warning');
         }
+        if (deviceType === 'Other' && !otherDeviceFields.validate()) {
+            isValid = false;
+        }
         // Field-selects are only marked required once showDeviceTypeFields()
         // runs for the chosen type, so the generic required-input loop above
         // already validates them — nothing further needed here.
@@ -360,6 +365,11 @@ function saveStepData(step) {
     // DOM order would silently overwrite the one the user actually filled in.
     if (step === 2) {
         const deviceType = formData.device_type;
+        if (deviceType === 'Other') {
+            Object.assign(formData, otherDeviceFields.values());
+        } else {
+            delete formData.other_config;
+        }
         const relevantFieldsByType = {
             EvaraTank: ['tank_height', 'distance_field', 'temperature_field'],
             EvaraFlow: ['meter_reading_field', 'flow_rate_field'],
@@ -426,7 +436,7 @@ function populateReview() {
     
     let reviewItems = [
         { label: 'Device ID', value: formData.name || 'Not provided' },
-        { label: 'Device Type', value: formData.device_type || 'Not provided' },
+        { label: 'Device Type', value: formData.other_config?.type_name || formData.device_type || 'Not provided' },
         { label: 'Platform', value: isEmqx ? '<span class="badge bg-success">EMQX (MQTT)</span>' : '<span class="badge bg-primary">ThingSpeak</span>', safe: true },
     ];
 
@@ -440,7 +450,11 @@ function populateReview() {
     (sensorFieldsByType[formData.device_type] || []).forEach(([label, key]) => {
         reviewItems.push({ label, value: formData[key] || 'Not provided' });
     });
-    reviewItems.push({ label: 'Filtering Method', value: formData.filtering_method || 'none' });
+    (formData.other_config?.fields || []).forEach(mapping => {
+        reviewItems.push({ label: 'Field Mapping', value: `${mapping.source} → ${mapping.target}` });
+    });
+    const methodLabel = {average: 'Mean', median: 'Median', none: 'None'};
+    reviewItems.push({ label: 'Filtering Method', value: methodLabel[formData.filtering_method] || 'None' });
 
     if (isEmqx) {
         reviewItems.push(

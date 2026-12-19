@@ -35,6 +35,8 @@ class FirestoreWorkerLease:
         self._stop = threading.Event()
         self._active = False
         self._applied_active = False
+        self._owned_until = None
+        self._peer_until = None
         self._state_lock = threading.Lock()
         self._transition_lock = threading.Lock()
         self._thread = threading.Thread(
@@ -46,7 +48,24 @@ class FirestoreWorkerLease:
     @property
     def active(self):
         with self._state_lock:
-            return self._active
+            return self._active and (
+                self._owned_until is None
+                or self._owned_until > datetime.now(timezone.utc)
+            )
+
+    @property
+    def owns_current_lease(self):
+        with self._state_lock:
+            return bool(
+                self._owned_until and self._owned_until > datetime.now(timezone.utc)
+            )
+
+    @property
+    def peer_active(self):
+        with self._state_lock:
+            return bool(
+                self._peer_until and self._peer_until > datetime.now(timezone.utc)
+            )
 
     def start(self):
         self._thread.start()
@@ -92,30 +111,41 @@ class FirestoreWorkerLease:
             return True
 
     def _claim_or_renew(self):
-        now = datetime.now(timezone.utc)
-        lease_until = now + timedelta(seconds=self._lease_seconds)
-
         @firestore.transactional
         def transaction_body(transaction):
-            snapshot = self._reference.get(transaction=transaction)
+            snapshot = self._reference.get(
+                transaction=transaction, retry=None, timeout=5
+            )
+            now = datetime.now(timezone.utc)
             data = snapshot.to_dict() or {}
             current_owner = data.get("owner")
             expires_at = data.get("expires_at")
             if current_owner and current_owner != self._owner and expires_at:
                 if expires_at > now:
-                    return False
+                    return False, expires_at if data.get("ready", True) else None
+            lease_until = now + timedelta(seconds=self._lease_seconds)
             transaction.set(
                 self._reference,
                 {
                     "owner": self._owner,
                     "host": socket.gethostname(),
                     "expires_at": lease_until,
+                    "ready": self.active,
                     "updated_at": firestore.SERVER_TIMESTAMP,
                 },
             )
-            return True
+            return True, lease_until
 
-        return transaction_body(self._db.transaction())
+        owns_lease, expiry = transaction_body(self._db.transaction())
+        with self._state_lock:
+            was_current = self._owned_until and self._owned_until > datetime.now(
+                timezone.utc
+            )
+            self._owned_until = expiry if owns_lease else None
+            self._peer_until = None if owns_lease else expiry
+            if not owns_lease or not was_current:
+                self._active = False
+        return owns_lease
 
     def _release(self):
         now = datetime.now(timezone.utc)
@@ -144,12 +174,16 @@ class FirestoreWorkerLease:
             try:
                 owns_lease = self._claim_or_renew()
                 if owns_lease:
-                    self._set_active(True)
+                    if not self._set_active(True):
+                        self._set_active(False)
+                        self._release()
                 else:
                     self._set_active(False)
             except Exception:
                 logger.exception("Telemetry worker lease check failed")
                 # Fail closed: stop consuming and processing if ownership
                 # cannot be renewed before another host claims the lease.
+                with self._state_lock:
+                    self._peer_until = None
                 self._set_active(False)
             self._stop.wait(self._poll_seconds)

@@ -11,11 +11,15 @@ import json
 import threading
 import logging
 import os
+from pathlib import Path
+import re
+import uuid
 from services.mqtt_queue import MQTTQueue
 from datetime import datetime, timezone
 from config import Config
 
 logger = logging.getLogger(__name__)
+MQTT_POSITIONAL_FIELDS = "_mqtt_positional_fields"
 
 
 class EMQXService:
@@ -28,6 +32,7 @@ class EMQXService:
 
     def __init__(self, queue_path=None):
         self.use_firebase = os.environ.get("USE_FIREBASE", "false").lower() == "true"
+        self._client_id_prefix = Config.EMQX_CLIENT_ID_PREFIX
 
         if self.use_firebase:
             from utils.encryption import get_encryption_service
@@ -60,6 +65,24 @@ class EMQXService:
         # different field slot (see _mqtt_message_to_feed).
         self._device_field_schemas = {}
         self._schema_lock = threading.Lock()
+
+    def use_installation_client_ids(self, instance_dir=None):
+        """Use a per-installation identifier persisted beside the MQTT queue."""
+        directory = Path(
+            instance_dir or Path(__file__).resolve().parents[1] / "instance"
+        )
+        identity = directory / "mqtt-client-id"
+        try:
+            with identity.open("x", encoding="ascii") as handle:
+                handle.write(uuid.uuid4().hex[:12] + "\n")
+        except FileExistsError:
+            pass
+        suffix = identity.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"[0-9a-f]{12}", suffix):
+            raise ValueError(
+                "instance/mqtt-client-id does not contain a valid installation ID"
+            )
+        self._client_id_prefix = f"{Config.EMQX_CLIENT_ID_PREFIX}-{suffix}"
 
     def subscribe_device(self, device_id, device_data):
         """
@@ -136,13 +159,8 @@ class EMQXService:
         self.unsubscribe_device(device_id)
 
         device_name = device_data.get("name", device_id)
-        # Persistent client_id (no timestamp suffix) so clean_session=False
-        # can resume the same session across reconnects and keep QoS 1
-        # messages durable. The prefix is configurable because this ID is
-        # otherwise identical in every deployment, and two live connections
-        # sharing one client_id disconnect each other in a loop — see
-        # Config.EMQX_CLIENT_ID_PREFIX.
-        client_id = f"{Config.EMQX_CLIENT_ID_PREFIX}-{device_id}"
+        # Resume persistent MQTT sessions on this installation after restarting.
+        client_id = f"{self._client_id_prefix}-{device_id}"
 
         try:
             # Create MQTT client (paho-mqtt v2.0+ API)
@@ -530,15 +548,21 @@ class EMQXService:
         feed["created_at"] = created_at
 
         # First copy all original message keys to feed (excluding metadata)
-        skip_keys = {"created_at", "timestamp", "entry_id", "device_id", "id"}
+        skip_keys = {
+            "created_at",
+            "timestamp",
+            "entry_id",
+            "device_id",
+            "id",
+            MQTT_POSITIONAL_FIELDS,
+        }
         for k, v in mqtt_msg.items():
             if k not in skip_keys and v is not None:
-                feed[k] = str(v)
+                feed[k] = v
 
         # Check if data is already in fieldN format
-        has_field_keys = any(
-            k.startswith("field") and k[5:].isdigit() for k in mqtt_msg.keys()
-        )
+        has_field_keys = any(f"field{i}" in mqtt_msg for i in range(1, 9))
+        feed[MQTT_POSITIONAL_FIELDS] = has_field_keys
 
         if has_field_keys:
             # Already in ThingSpeak format — ensure field1 through field8 are set

@@ -42,6 +42,7 @@ ALLOWED_DEVICE_UPDATE_FIELDS = {
     "longitude",
     "is_active",
     "device_type",
+    "other_config",
     "tank_height",
     "distance_field",
     "temperature_field",
@@ -269,7 +270,7 @@ class LocalDeviceStore:
     # FIREBASE SYNC
     # ------------------------------------------------------------------
 
-    def sync_from_firebase(self) -> bool:
+    def sync_from_firebase(self, *, fresh=False, timeout=None) -> bool:
         """Pull device data from Firebase, merging with local runtime fields."""
         # Local runtime fields that should NOT be overwritten by Firebase.
         # None of these are ever written back to Firestore (sync_to_firebase()
@@ -297,7 +298,8 @@ class LocalDeviceStore:
                 return False
 
             logger.info("[LocalStore] Scaling Sync: Pulling batch from Firebase...")
-            devices = fs.list_devices(limit=10000)  # Support massive scale
+            options = {"fresh": fresh, "timeout": timeout} if fresh or timeout else {}
+            devices = fs.list_devices(limit=10000, **options)
 
             with self._lock:
                 # Devices deleted in Firestore since the last sync must be
@@ -310,7 +312,8 @@ class LocalDeviceStore:
                 removed_ids = set(self._devices.keys()) - {d.get("id") for d in devices}
 
                 new_devices = {}
-                for device in devices:
+                for remote_device in devices:
+                    device = dict(remote_device)
                     did = device.get("id")
                     existing = self._devices.get(did)
 

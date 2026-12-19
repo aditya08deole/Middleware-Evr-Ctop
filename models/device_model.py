@@ -15,6 +15,9 @@ class Device(db.Model):
     ctop_url_2 = db.Column(db.String(255), nullable=True)
     auth_token = db.Column(db.String(255), nullable=False)
     device_type = db.Column(db.String(50), nullable=False, default="EvaraTank")
+    extra_settings = db.relationship(
+        "DeviceExtraSettings", uselist=False, cascade="all, delete-orphan"
+    )
     latitude = db.Column(db.Float, nullable=True)
     longitude = db.Column(db.Float, nullable=True)
 
@@ -94,6 +97,7 @@ class Device(db.Model):
             "id": self.id,
             "name": self.name,
             "device_type": self.device_type,
+            "other_config": self.other_config if self.device_type == "Other" else {},
             "channel_id": self.channel_id,
             "data_source": self.data_source or "thingspeak",
             "emqx_broker_url": self.emqx_broker_url,
@@ -104,6 +108,8 @@ class Device(db.Model):
             "emqx_qos": self.emqx_qos,
             "emqx_ca_cert_path": self.emqx_ca_cert_path,
             "emqx_tls_insecure": self.emqx_tls_insecure,
+            "emqx_transport": self.emqx_transport,
+            "emqx_ws_path": self.emqx_ws_path,
             # SECURITY: api_key, auth_token, emqx_password intentionally excluded from public API responses
             "ctop_url_1": self.ctop_url_1,
             "ctop_url_2": self.ctop_url_2,
@@ -143,5 +149,47 @@ class Device(db.Model):
         data["emqx_password"] = self.emqx_password
         return data
 
+    @property
+    def other_config(self):
+        return (self.extra_settings.other_config or {}) if self.extra_settings else {}
+
+    @other_config.setter
+    def other_config(self, value):
+        if self.extra_settings is not None:
+            self.extra_settings.other_config = value
+        elif value:
+            self.extra_settings = DeviceExtraSettings(other_config=value)
+
+    @property
+    def emqx_transport(self):
+        return (
+            (self.extra_settings.emqx_transport or "tcp")
+            if self.extra_settings
+            else "tcp"
+        )
+
+    @property
+    def emqx_ws_path(self):
+        return self.extra_settings.emqx_ws_path if self.extra_settings else None
+
+    def set_emqx_transport(self, transport, path):
+        if self.extra_settings is None:
+            if transport != "websockets":
+                return
+            self.extra_settings = DeviceExtraSettings()
+        self.extra_settings.emqx_transport = transport
+        self.extra_settings.emqx_ws_path = path if transport == "websockets" else None
+
     def __repr__(self):
         return f"<Device {self.name} (Platform: {self.data_source})>"
+
+
+class DeviceExtraSettings(db.Model):
+    """New SQLite settings in a table created alongside existing device rows."""
+
+    __tablename__ = "device_extra_settings"
+
+    device_id = db.Column(db.Integer, db.ForeignKey("devices.id"), primary_key=True)
+    other_config = db.Column(db.JSON, default=dict, nullable=False)
+    emqx_transport = db.Column(db.String(20), default="tcp", nullable=False)
+    emqx_ws_path = db.Column(db.String(255))

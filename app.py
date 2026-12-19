@@ -91,35 +91,16 @@ def create_app(config_name="default"):
     # EMQX subscribe saw zero devices (self-healed within one scheduler tick
     # via fetch_data()'s auto-subscribe fallback, but there's no reason to
     # rely on that when a straight reorder avoids the gap entirely).
-    from utils.local_device_store import local_device_store
-
+    use_firestore = app.config["USE_FIREBASE"]
+    preview = os.environ.get("PREVIEW_TELEMETRY_MONITOR", "").lower() == "true"
     logger = app.logger
-    logger.info("Performing startup sync from Firebase...")
-    local_device_store.sync_from_firebase()
+    if use_firestore:
+        from utils.delivery_config import refresh_delivery_config
 
-    # 1b. Warm the CTOP host registry and field-mapping caches (Settings →
-    # CTOP Hosts / CTOP Parameter Mapping) so the scheduler's very first
-    # tick already has them, instead of waiting for someone to open the
-    # Settings page first. Best-effort: Firestore being briefly unavailable
-    # here shouldn't stop the app from starting — the two GET routes
-    # already seed/refresh these same caches on first request as a backup.
-    try:
-        from firebase.firestore_service import FirestoreService
-        from services.ctop_service import set_ctop_hosts
-        from services.preprocess_service import set_ctop_field_map_overrides
-
-        fs = FirestoreService()
-        hosts_doc = fs.get_named_settings("ctop_hosts")
-        if hosts_doc.get("hosts"):
-            set_ctop_hosts(hosts_doc["hosts"])
-
-        mapping_doc = fs.get_named_settings("ctop_field_mapping")
-        if mapping_doc.get("overrides"):
-            set_ctop_field_map_overrides(mapping_doc["overrides"])
-    except Exception as e:
-        logger.warning(
-            f"Could not warm CTOP hosts/field-mapping caches at startup: {e}"
-        )
+        try:
+            refresh_delivery_config()
+        except Exception as exc:
+            logger.warning("Could not load delivery configuration at startup: %s", exc)
 
     # 2. Ensure device cache is warmed up
     from utils.device_cache import device_cache
@@ -135,11 +116,12 @@ def create_app(config_name="default"):
     # A non-blocking local fcntl lock elects one process per host. Firestore
     # production mode also uses a shared lease to elect one telemetry worker
     # across servers; standby servers continue serving HTTP without MQTT work.
-    init_scheduler(app)
+    if not preview:
+        init_scheduler(app)
 
     # A preview can observe telemetry without starting another CTOP pipeline.
     telemetry_monitor = None
-    if os.environ.get("PREVIEW_TELEMETRY_MONITOR") == "true":
+    if preview:
         from utils.device_cache import device_cache
         from utils.telemetry_status import PreviewTelemetryMonitor
 
@@ -191,27 +173,23 @@ def create_app(config_name="default"):
         """Report HTTP readiness and whether this host owns telemetry work."""
         from utils import scheduler
 
-        running = scheduler.running
-        scheduler_state = "running" if running else "stopped"
-        if running and os.environ.get("USE_FIREBASE", "false").lower() == "true":
-            try:
-                from utils.scheduler_firestore import telemetry_worker_active
+        if preview:
+            scheduler_state = "disabled-preview"
+        elif not scheduler.running:
+            scheduler_state = "stopped"
+        elif use_firestore:
+            from utils.scheduler_firestore import telemetry_worker_role
 
-                scheduler_state = "running" if telemetry_worker_active() else "standby"
-            except Exception:
-                scheduler_state = "standby"
-        preview = os.environ.get("PREVIEW_TELEMETRY_MONITOR", "").lower() == "true"
-        ready = running or preview
+            scheduler_state = telemetry_worker_role()
+        else:
+            scheduler_state = "running"
+        ready = scheduler_state in ("running", "standby", "disabled-preview")
         return (
             jsonify(
                 {
                     "status": "healthy" if ready else "degraded",
                     "environment": os.environ.get("FLASK_ENV", "development"),
-                    "scheduler": (
-                        scheduler_state
-                        if running
-                        else ("disabled-preview" if preview else "stopped")
-                    ),
+                    "scheduler": scheduler_state,
                 }
             ),
             200 if ready else 503,

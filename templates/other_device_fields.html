@@ -1,0 +1,52 @@
+{% set other = device.other_config if device and device.other_config else {} %}
+<div id="other-device-fields" class="device-specific-fields" style="display: none;"
+     data-config='{{ other|tojson }}'>
+    <div class="mb-3">
+        <label for="other-type-name" class="form-label">Device Type Name *</label>
+        <input id="other-type-name" class="form-control" maxlength="80"
+               value="{{ other.get('type_name', '') }}" placeholder="e.g. Pressure Sensor" disabled>
+    </div>
+    <h6>Field Mapping</h6>
+    <p class="form-text" id="other-source-hint"></p>
+    <div data-mapping-rows></div>
+    <template data-mapping-template>
+        <div class="row g-2 align-items-end mb-2" data-mapping-row>
+            <label class="col-sm">
+                <span class="form-label">Source Field</span>
+                <input class="form-control" data-source-key maxlength="128" autocomplete="off" required>
+            </label>
+            <label class="col-sm">
+                <span class="form-label">CTOP Key</span>
+                <input class="form-control" data-target-key maxlength="128" autocomplete="off" required>
+            </label>
+            <label class="col-sm">
+                <span class="form-label">Value Format</span>
+                <select class="form-select" data-value-type>
+                    <option value="raw">As received</option>
+                    <option value="number">Number</option>
+                </select>
+            </label>
+            <div class="col-sm-auto">
+                <button class="btn btn-outline-secondary" type="button" data-remove-mapping>Remove</button>
+            </div>
+        </div>
+    </template>
+    <button class="btn btn-outline-primary btn-sm mb-3" type="button" data-add-mapping disabled>Add Field</button>
+    <div class="row">
+        <div class="col-md-6 mb-3">
+            <label for="other-filter" class="form-label">Filtering</label>
+            <select id="other-filter" class="form-select" disabled>
+                {% set method = device.filtering_method if device else 'none' %}
+                <option value="none" {{ 'selected' if method == 'none' }}>None</option>
+                <option value="average" {{ 'selected' if method == 'average' }}>Mean</option>
+                <option value="median" {{ 'selected' if method == 'median' }}>Median</option>
+            </select>
+        </div>
+        <div class="col-md-6 mb-3" data-other-window>
+            <label for="other-filter-window" class="form-label">Filter Window</label>
+            <input id="other-filter-window" class="form-control" type="number" min="1" max="50"
+                   value="{{ device.filter_window if device and device.filter_window else 5 }}" required disabled>
+            <div class="form-text">Recent numeric readings per field</div>
+        </div>
+    </div>
+</div>

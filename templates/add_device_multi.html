@@ -202,6 +202,7 @@
                                     <option value="EvaraDeep">EvaraDeep</option>
                                     <option value="EvaraTDS">EvaraTDS</option>
                                     <option value="EvaraValve">EvaraValve</option>
+                                    <option value="Other">Others</option>
                                 </select>
                                 <div class="form-text">Determines which sensor fields CTOP expects from this device</div>
                                 <div data-error="device_type"></div>
@@ -359,6 +360,8 @@
                                     </div>
                                 </div>
                             </div>
+
+                            {% include 'other_device_fields.html' %}
 
                             <div class="d-flex justify-content-between">
                                 <button type="button" class="btn btn-secondary" onclick="previousStep()">
@@ -560,5 +563,6 @@
 }
 </style>
 
+<script src="{{ url_for('static', filename='js/other-device-fields.js') }}"></script>
 <script src="{{ url_for('static', filename='js/multi-step-form.js') }}"></script>
 {% endblock %}

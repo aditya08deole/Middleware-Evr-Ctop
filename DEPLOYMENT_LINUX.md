@@ -104,12 +104,22 @@ Before deployment, the runner confirms the candidate is still the latest
 state. A failed source sync, preflight, image build, startup, or health check
 restores the previous source tree and image, then verifies the previous
 health endpoint and dashboard route. Before a release is marked stable, the
-deploy also waits up to 180 seconds for at least one enabled device to have a
-verified online or offline status. This catches a rollout that leaves every
-device Unknown while still allowing an individual device with bad credentials
-to remain Unknown with its connection reason. If no enabled devices are
-configured, the telemetry gate is skipped. Set `TELEMETRY_READY_TIMEOUT` to
-change the wait period. The failed SHA is recorded in
+deploy requires a running telemetry worker or a standby server that can verify
+another worker owns the shared Firestore lease. The active server also waits
+up to 180 seconds for at least one enabled device to have a verified online
+or offline status. If all configured devices are disabled, device telemetry
+is optional. Set `TELEMETRY_READY_TIMEOUT` to change the wait period.
+
+Every server loads the same Firestore device mappings and CTOP destinations.
+A server refreshes them before it takes over and every 120 seconds while it
+sends. Set `DELIVERY_CONFIG_REFRESH_SECONDS` in `.env` to tune that interval
+(minimum 60 seconds). Use the service account and encryption key for the same
+Firestore deployment on every server. Keep each server's `instance/` directory
+persistent and separate. Its MQTT client ID survives restarts without colliding
+with clients on other hosts. Stop an active localhost forwarding process when
+you want a deployed server to take over the shared worker lease.
+
+The failed SHA is recorded in
 `.deploy-state/failed-<sha>` so scheduled runs do not retry it repeatedly. A
 release is marked current only after the deployment checks pass.
 

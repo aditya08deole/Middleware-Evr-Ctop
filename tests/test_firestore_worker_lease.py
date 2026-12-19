@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 from utils.firestore_worker_lease import FirestoreWorkerLease
@@ -59,3 +60,18 @@ def test_processing_fence_closes_even_if_standby_callback_fails():
     assert lease.active is True
     assert lease._set_active(False) is True
     assert calls == ["active", "standby", "active", "standby"]
+
+
+def test_expired_lease_fences_processing_and_standby_readiness():
+    lease = FirestoreWorkerLease(MagicMock(), lambda: None, lambda: None)
+    now = datetime.now(timezone.utc)
+    assert lease._set_active(True)
+
+    lease._owned_until = now - timedelta(seconds=1)
+    assert not lease.active
+    assert not lease.owns_current_lease
+
+    lease._peer_until = now + timedelta(seconds=30)
+    assert lease.peer_active
+    lease._peer_until = now - timedelta(seconds=1)
+    assert not lease.peer_active

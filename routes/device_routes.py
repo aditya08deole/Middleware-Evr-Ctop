@@ -2,7 +2,10 @@ from flask import Blueprint, request, jsonify
 from models import db, Device, Log
 from services import ThingSpeakService, PreprocessService, CTOPService
 from middleware import handle_errors
-from middleware.validation_middleware import validate_device_data
+from middleware.validation_middleware import (
+    validate_device_data,
+    validate_other_device_config,
+)
 from utils.encryption import get_encryption_service
 from datetime import datetime
 
@@ -142,6 +145,14 @@ def add_device():
             emqx_tls_insecure=encrypted_data.get("emqx_tls_insecure", False),
         )
 
+        if device.device_type == "Other":
+            device.other_config = encrypted_data["other_config"]
+        if data_source == "emqx":
+            device.set_emqx_transport(
+                encrypted_data.get("emqx_transport") or "tcp",
+                encrypted_data.get("emqx_ws_path"),
+            )
+
         db.session.add(device)
         db.session.commit()
 
@@ -186,6 +197,15 @@ def update_device(device_id):
     if not device:
         return jsonify({"success": False, "error": "Device not found"}), 404
     data = request.get_json()
+    if not data:
+        return jsonify({"success": False, "error": "Request body is required"}), 400
+    effective_device = {**device.to_dict(), **data}
+    try:
+        validate_other_device_config(effective_device)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    if "emqx_transport" in data and data["emqx_transport"] not in ("tcp", "websockets"):
+        return jsonify({"success": False, "error": "Invalid EMQX transport"}), 400
 
     # Encrypt sensitive fields if a new value was provided — previously only
     # emqx_password was handled here, so a PUT that changed api_key or
@@ -207,6 +227,12 @@ def update_device(device_id):
             device.name = data["name"]
         if "device_type" in data:
             device.device_type = data["device_type"]
+        if "other_config" in data:
+            device.other_config = (
+                effective_device["other_config"]
+                if device.device_type == "Other"
+                else {}
+            )
         if "channel_id" in data:
             device.channel_id = data["channel_id"]
         if "api_key" in data:
@@ -266,6 +292,10 @@ def update_device(device_id):
             device.emqx_ca_cert_path = data["emqx_ca_cert_path"]
         if "emqx_tls_insecure" in data:
             device.emqx_tls_insecure = data["emqx_tls_insecure"]
+        if "emqx_transport" in data or "emqx_ws_path" in data:
+            device.set_emqx_transport(
+                effective_device["emqx_transport"], effective_device["emqx_ws_path"]
+            )
 
         device.updated_at = datetime.utcnow()
         db.session.commit()

@@ -35,9 +35,14 @@ class FirestoreService:
             return
 
         try:
+            cred = credentials.Certificate(credentials_path)
+            expected_project = os.environ.get("FIREBASE_PROJECT_ID")
+            if expected_project and cred.project_id != expected_project:
+                raise ValueError(
+                    "The service account does not match FIREBASE_PROJECT_ID"
+                )
             # Check if Firebase is already initialized
             if not firebase_admin._apps:
-                cred = credentials.Certificate(credentials_path)
                 firebase_admin.initialize_app(cred)
 
             self._db = firestore.client()
@@ -84,7 +89,9 @@ class FirestoreService:
     _devices_cache = {"data": None, "timestamp": 0}
     CACHE_TTL_SECONDS = 60
 
-    def list_devices(self, filters: Dict = None, limit: int = 100) -> List[Dict]:
+    def list_devices(
+        self, filters: Dict = None, limit: int = 100, *, fresh=False, timeout=None
+    ) -> List[Dict]:
         """List devices with optional filters, using a short-lived cache"""
         if not self.is_initialized():
             raise Exception("Firestore not initialized")
@@ -96,7 +103,7 @@ class FirestoreService:
         # Determine if we can use cache (only if no custom filters/limits are strictly required,
         # or we cache the general list and filter in memory. Let's cache the unfiltered limit=100 list)
         is_cacheable = filters == {"is_active": True} or not filters
-        if is_cacheable and self._devices_cache["data"] is not None:
+        if not fresh and is_cacheable and self._devices_cache["data"] is not None:
             if current_time - self._devices_cache["timestamp"] < self.CACHE_TTL_SECONDS:
                 cached_devices = self._devices_cache["data"]
                 if filters and "is_active" in filters:
@@ -120,7 +127,8 @@ class FirestoreService:
         query = query.limit(limit)
 
         try:
-            docs = query.stream()
+            options = {"timeout": timeout, "retry": None} if timeout is not None else {}
+            docs = query.stream(**options)
             devices = []
             for doc in docs:
                 device = doc.to_dict()
@@ -385,14 +393,15 @@ class FirestoreService:
         settings_ref.set(settings, merge=True)
         return True
 
-    def get_named_settings(self, doc_id: str) -> Dict:
+    def get_named_settings(self, doc_id: str, *, timeout=None) -> Dict:
         """Read-only counterpart to create_or_update_settings() — fetch a
         named settings document (e.g. 'ctop_hosts', 'ctop_field_mapping').
         Returns {} if the document doesn't exist yet (first run)."""
         if not self.is_initialized():
             raise Exception("Firestore not initialized")
 
-        doc = self._db.collection("settings").document(doc_id).get()
+        options = {"timeout": timeout, "retry": None} if timeout is not None else {}
+        doc = self._db.collection("settings").document(doc_id).get(**options)
         return doc.to_dict() if doc.exists else {}
 
     # Real-time listener

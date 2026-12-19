@@ -304,7 +304,10 @@ class RealtimeDashboard {
             
             const isEmqx = device.data_source === 'emqx';
             const safeName = this.escapeHtml(device.name);
-            const safeDeviceType = this.escapeHtml(device.device_type || 'Unknown');
+            const typeText = device.device_type === 'Other'
+                ? (device.other_config?.type_name || 'Others')
+                : (device.device_type || 'Unknown');
+            const safeDeviceType = this.escapeHtml(typeText);
             const safeTopic = this.escapeHtml(device.emqx_topic || '');
             const safeChannelId = this.escapeHtml(device.channel_id);
             const safeId = this.escapeHtml(device.id);
@@ -324,7 +327,7 @@ class RealtimeDashboard {
                 row.setAttribute('data-status-bucket', statusBucket);
                 row.setAttribute('data-platform', platformValue);
                 row.setAttribute('data-sort-name', device.name || '');
-                row.setAttribute('data-sort-type', device.device_type || '');
+                row.setAttribute('data-sort-type', typeText);
                 row.setAttribute('data-sort-status', statusText);
                 row.setAttribute('data-sort-sync', syncSortValue);
 
@@ -374,7 +377,7 @@ class RealtimeDashboard {
                 row.setAttribute('data-status-bucket', statusBucket);
                 row.setAttribute('data-platform', platformValue);
                 row.setAttribute('data-sort-name', device.name || '');
-                row.setAttribute('data-sort-type', device.device_type || '');
+                row.setAttribute('data-sort-type', typeText);
                 row.setAttribute('data-sort-status', statusText);
                 row.setAttribute('data-sort-sync', syncSortValue);
 
@@ -409,7 +412,6 @@ class RealtimeDashboard {
 
                 // 4. Update Type Badge
                 const typeBadge = row.querySelector('.col-type .badge');
-                const typeText = device.device_type || 'Unknown';
                 if (typeBadge && typeBadge.textContent !== typeText) {
                     typeBadge.textContent = typeText;
                     this.triggerUpdate(typeBadge);

@@ -16,6 +16,7 @@
 !.env.example
 encryption.key
 service-account-key.json
+scripts/apply_*_creds*.py
 static/js/firebase-config.js
 *.zip
 *.zip.sha256
