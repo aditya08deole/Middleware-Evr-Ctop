@@ -31,9 +31,9 @@ Group=__RUN_USER__
 # orphans every credential in Firestore.
 ExecStartPre=/usr/bin/env bash scripts/preflight.sh
 
-ExecStart=/usr/bin/docker compose up -d --remove-orphans
-ExecStop=/usr/bin/docker compose down
-ExecReload=/usr/bin/docker compose up -d --remove-orphans
+ExecStart=/usr/bin/env bash scripts/compose-service.sh up
+ExecStop=/usr/bin/env bash scripts/compose-service.sh down
+ExecReload=/usr/bin/env bash scripts/compose-service.sh up
 
 # A cold start pulls the device list from Firebase and opens one MQTT
 # subscription per EMQX device; the default 90s is not always enough.

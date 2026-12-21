@@ -51,7 +51,7 @@ chown "$DEPLOY_USER:$DEPLOY_GROUP" "$STAGE"
 chmod 700 "$STAGE"
 runuser -u "$DEPLOY_USER" -- python3 -m zipfile -e "$PAYLOAD" "$STAGE"
 
-for required in .env encryption.key service-account-key.json docker-compose.yml scripts/deploy-zip.sh; do
+for required in .env encryption.key service-account-key.json docker-compose.yml scripts/deploy-zip.sh scripts/compose-service.sh; do
     [[ -s "$STAGE/$required" ]] || die "release is missing $required"
 done
 
